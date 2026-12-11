@@ -5,6 +5,7 @@
 #include "graphics_impl.h"
 #include "render_window/render_window_impl.h"
 #include "nau/module/module.h"
+#include "imgui/imguiKeyboard.h"
 
 namespace nau
 {
@@ -18,6 +19,9 @@ namespace nau
         {
             NAU_MODULE_EXPORT_CLASS(GraphicsImpl);
             NAU_MODULE_EXPORT_CLASS(nau::render::RenderWindowImpl);
+#if defined(_WIN32)
+            NAU_MODULE_EXPORT_SERVICE(nau::ImGuiKeyboardMsgHandler);
+#endif
         }
         void deinitialize() override
         {

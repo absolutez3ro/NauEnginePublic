@@ -11,6 +11,8 @@ namespace nau
     class DataBlock;
 }
 
+struct ImDrawData;
+
 enum class ImGuiState
 {
   OFF,
@@ -36,6 +38,23 @@ void imgui_render();
 NAU_GRAPHICS_EXPORT void imgui_cache_render_data();
 NAU_GRAPHICS_EXPORT void imgui_copy_render_data();
 void imgui_render_copied_data();
+// The frame imgui_render_copied_data() would draw: the snapshot the main thread handed to the render thread
+// (imgui_copy_render_data). The render thread may use it until the next imgui_copy_render_data(); nullptr before the
+// first one. Used by the Mgpu UI layer, where GPU1 draws this snapshot instead (mgpu/bridge/mgpu_ui_layer.h).
+NAU_GRAPHICS_EXPORT ImDrawData* imgui_get_copied_data();
+
+// Switches of the UI layer of the main window (render_graph.cpp). F7 / F6 and the Settings window of the sample both
+// change them; the start values come from NAU_UI_LAYER / NAU_UI_BLUR.
+// UI layer: ImGui and cocos are drawn into a texture of their own and composited over the scene in a separate pass
+// (ui_composite); off: straight into the back buffer.
+NAU_GRAPHICS_EXPORT void imgui_set_ui_layer_enabled(bool enabled);
+NAU_GRAPHICS_EXPORT bool imgui_is_ui_layer_enabled();
+// false while the ui_composite material is not loaded: then the layer is not drawn even when enabled.
+NAU_GRAPHICS_EXPORT bool imgui_is_ui_layer_available();
+// UI blur. Needs the UI layer, or the UI on GPU1 (blurred there).
+NAU_GRAPHICS_EXPORT void imgui_set_ui_blur_enabled(bool enabled);
+NAU_GRAPHICS_EXPORT bool imgui_is_ui_blur_enabled();
+
 //nau::DataBlock *imgui_get_blk();
 void imgui_save_blk();
 void imgui_window_set_visible(const char *group, const char *name, const bool visible);

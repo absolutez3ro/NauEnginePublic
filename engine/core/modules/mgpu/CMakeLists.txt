@@ -29,8 +29,13 @@ nau_collect_files(PublicHeaders
   MASK "*.h"
 )
 
+# Dear ImGui's own D3D12 backend (MIT, unmodified, v1.82 = the version in engine/3rdparty_libs/imgui): the UI layer
+# bridge draws Nau's ImGui frame with it on the second adapter (src/bridge/mgpu_ui_layer.cpp). It is compiled here and
+# not in the imgui target, so the D3D12 dependency stays inside Mgpu.
+set(ImGuiBackendDir ${CMAKE_CURRENT_SOURCE_DIR}/../../../3rdparty_libs/imgui/backends)
+
 nau_add_module(${TargetName}
-  SOURCES ${Sources} ${PublicHeaders} ${PlasmaBytecode}
+  SOURCES ${Sources} ${PublicHeaders} ${PlasmaBytecode} ${ImGuiBackendDir}/imgui_impl_dx12.cpp ${ImGuiBackendDir}/imgui_impl_dx12.h
   FOLDER "${NauEngineFolder}/core/modules"
   EXPORT_AS_LIBRARY
 )
@@ -39,7 +44,16 @@ target_link_libraries(${TargetName} PRIVATE
   Render
   d3d12
   dxgi
+  d3dcompiler
+  imgui
+  GpuProfiler
 )
+
+# The UI layer blurs on the second adapter with the same kernel the SceneBase composite uses on Nau's adapter.
+set(UiBlurKernel "${CMAKE_SOURCE_DIR}/samples/sceneBase/content/shaders/include/ui_blur.hlsli")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${UiBlurKernel}")
+file(READ "${UiBlurKernel}" UiBlurSource)
+configure_file(src/bridge/ui_blur_shader.h.in generated/ui_blur_shader.h @ONLY)
 
 # Makes nau/mgpu/bridge/mgpu_bridge.h declare the bridge itself instead of the inline stubs.
 target_compile_definitions(${TargetName} PUBLIC NAU_ENABLE_MGPU=1)
@@ -51,6 +65,8 @@ target_include_directories(${TargetName} PUBLIC
 
 target_include_directories(${TargetName} PRIVATE
   ${CMAKE_CURRENT_BINARY_DIR}
+  ${CMAKE_CURRENT_BINARY_DIR}/generated
+  ${ImGuiBackendDir}
   ${CMAKE_CURRENT_SOURCE_DIR}/../render/src
 )
 

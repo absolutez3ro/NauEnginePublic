@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-3 Clause license that can be found in the LICENSE file.
 
 #pragma once
+#include "nau/samples/settings_sections.h"
 #include "nau/scene/camera/camera.h"
 #include "nau/scene/components/component.h"
 #include "nau/scene/components/component_life_cycle.h"
@@ -53,11 +54,44 @@ namespace nau::sample
         eastl::u8string m_name = u8"Default Name";
         float m_motionFactor = 1.0f;
         float m_stepFactor = 10.0f;
+        // Frames left during which Escape does not quit: it has just ended an ImGui text field.
+        int m_escapeBlockFrames = 0;
 
         CamControlKind m_cameraKind = CamControlKind::UseCameraManager;
         nau::Ptr<scene::ICameraControl> m_camera;
 
         scene::OmnilightComponent* m_omnilightComponent = nullptr;
         scene::SpotlightComponent* m_spotlightComponent = nullptr;
+
+        // Light settings edited in the Settings window (or in windows of their own when no Settings window exists); applied
+        // to the components every frame, whether the section is open or not.
+        struct OmnilightSettings
+        {
+            float intensity = 4.0f;
+            float radius = 7.5f;
+            float attenuation = 50.0f;
+            float shift[3] = {0.0f, 0.0f, 0.0f};
+            bool drawDebug = true;
+            float color[3] = {1.0f, 1.0f, 0.0f};
+        } m_omni;
+
+        struct SpotlightSettings
+        {
+            float intensity = 1.0f;
+            float radius = 1.0f;
+            float attenuation = 1.0f;
+            float angle = 30.0f;
+            float direction[3] = {0.0f, 0.0f, -1.0f};
+            float shift[3] = {0.0f, 0.0f, 0.0f};
+            bool drawDebug = true;
+            float color[3] = {0.0f, 1.0f, 0.0f};
+        } m_spot;
+
+        void registerSections();
+        void drawCameraSection(ISettingsItems* items);
+        void drawOmnilightSection(ISettingsItems* items);
+        void drawSpotlightSection(ISettingsItems* items);
+        void applyLights();
+        bool m_sectionsRegistered = false;
     };
 }  // namespace nau::sample

@@ -7,20 +7,34 @@
 
 namespace nau::sample
 {
+    class SettingsPanel;
+
     /**
-     * @brief Switches the Mgpu path with the M key and shows its state in the "MGPU" window.
+     * @brief Switches of the UI layer and of the Mgpu paths: the "UI layer and MGPU" section of the Settings window.
      *
-     * With the path on and two adapters the screen alternates between the scene and the image
-     * drawn by the secondary adapter. With one adapter or with the path off only the scene is shown.
+     * M (pressed and released alone) switches the transfer test of nau::mgpu::bridge: the screen alternates between
+     * the scene and the image drawn by the secondary adapter. M+U switches the UI layer drawn by the secondary adapter
+     * (nau::mgpu::ui_layer). The section has these switches and F7 / F6 (dag_imgui.h) as check boxes and shows where the
+     * UI is drawn. Shortcuts are ignored while an ImGui text field takes the keyboard.
      */
     class MgpuToggle final : public scene::Component,
-                             public scene::IComponentUpdate
+                             public scene::IComponentUpdate,
+                             public scene::IComponentEvents
     {
     public:
-        NAU_OBJECT(MgpuToggle, scene::Component, scene::IComponentUpdate)
+        NAU_OBJECT(MgpuToggle, scene::Component, scene::IComponentUpdate, scene::IComponentEvents)
         NAU_DECLARE_DYNAMIC_OBJECT
+
+        ~MgpuToggle() override;
 
     private:
         void updateComponent(float dt) override;
+        void onComponentActivated() override;
+        void onComponentDeactivated() override;
+
+        void drawSection(SettingsPanel& panel);
+
+        bool m_mWasDown = false;
+        bool m_chordUsed = false; // M was held together with another key: its release does not switch the transfer test
     };
 }  // namespace nau::sample
