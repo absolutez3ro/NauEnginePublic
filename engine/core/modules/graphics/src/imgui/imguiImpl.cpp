@@ -16,6 +16,7 @@
 //#include "nau/dataBlock/dag_dataBlockUtils.h"
 #include "nau/osApiWrappers/dag_direct.h"
 #include "nau/diag/logging.h"
+#include "../render_window/dof_controls.h"
 
 
 
@@ -310,6 +311,9 @@ ImDrawData* copyDrawData(ImDrawData* data)
 
 void imgui_cache_render_data()
 {
+    if (imgui_state != ImGuiState::OFF && !frameEnded)
+        nau::render::drawDofControls();
+
     if(cachedDrawData)
     {
         deleteDrawData(cachedDrawData);

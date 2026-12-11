@@ -394,7 +394,23 @@ enum
   // par2: uint64_t*
   DRV3D_COMMAND_GET_BUFFER_GPU_ADDRESS,
 
+  // DX12-only commands used by the MGPU DOF bridge. Appended to preserve existing command values.
+  DRV3D_COMMAND_D3D12_COPY_EXTERNAL_BUFFER,
+  DRV3D_COMMAND_D3D12_EXTERNAL_FENCE,
+
   DRV3D_COMMAND_USER = 1000,
+};
+
+struct D3D12ExternalBufferCopy
+{
+  uint32_t format;
+  bool toBuffer;
+};
+
+struct D3D12ExternalFenceSync
+{
+  uint64_t value;
+  bool wait;
 };
 
 enum

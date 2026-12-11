@@ -1514,6 +1514,7 @@ void FrameInfo::shutdown(DeviceQueueGroup &queue_group, PipelineManager &pipe_ma
   earlyUploadCommands.shutdown();
   lateUploadCommands.shutdown();
   readBackCommands.shutdown();
+  usedExternalResources.clear();
 
   for (auto &&prog : deletedPrograms)
     pipe_man.removeProgram(prog);
@@ -1537,6 +1538,7 @@ int64_t FrameInfo::beginFrame(Device &device, DeviceQueueGroup &queue_group, Pip
   auto waitTicks = ref_time_ticks();
   wait_for_frame_progress_with_event(queue_group, progress, progressEvent.get(), "FrameInfo::beginFrame");
   waitTicks = ref_time_ticks() - waitTicks;
+  usedExternalResources.clear();
 
   backendQueryManager.flush();
 
@@ -1577,6 +1579,7 @@ void FrameInfo::preRecovery(DeviceQueueGroup &queue_group, PipelineManager &pipe
   earlyUploadCommands.shutdown();
   lateUploadCommands.shutdown();
   readBackCommands.shutdown();
+  usedExternalResources.clear();
 
   for (auto &&prog : deletedPrograms)
     pipe_man.removeProgram(prog);

@@ -1257,6 +1257,24 @@ void DeviceContext::copyImage(Image *src, Image *dst, const ImageCopy &copy)
   immediateModeExecute();
 }
 
+void DeviceContext::copyExternalBuffer(Image *image, ID3D12Resource *buffer,
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint, bool toBuffer)
+{
+  DX12_LOCK_FRONT();
+  buffer->AddRef();
+  commandStream.pushBack(make_command<CmdCopyExternalBuffer>(image, buffer, footprint, toBuffer));
+  immediateModeExecute();
+}
+
+void DeviceContext::queueExternalFence(ID3D12Fence *fence, uint64_t value, bool wait)
+{
+  DX12_LOCK_FRONT();
+  fence->AddRef();
+  commandStream.pushBack(make_command<CmdQueueExternalFence>(fence, value, wait, front.recordingWorkItemProgress));
+  immediateModeExecute();
+  frontFlush();
+}
+
 void DeviceContext::resolveMultiSampleImage(Image *src, Image *dst)
 {
   auto cmd = make_command<CmdResolveMultiSampleImage>(src, dst);
@@ -4168,6 +4186,57 @@ void DeviceContext::ExecutionContext::copyImage(Image *src, Image *dst, const Im
 
   dirtyTextureState(src);
   dirtyTextureState(dst);
+}
+
+void DeviceContext::ExecutionContext::copyExternalBuffer(Image *image, ID3D12Resource *buffer,
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint, bool toBuffer)
+{
+  ComPtr<ID3D12Resource> retained;
+  retained.Attach(buffer);
+  contextState.getFrameData().usedExternalResources.push_back(eastl::move(retained));
+  if (!readyCommandList()) return;
+  disablePredication();
+
+  auto& barriers = contextState.graphicsCommandListBarrierBatch;
+  const auto bufferState = toBuffer ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE;
+  barriers.transition(buffer, SubresourceIndex::make(0), D3D12_RESOURCE_STATE_COMMON, bufferState);
+  if (toBuffer)
+    contextState.resourceStates.useTextureAsCopySourceForWholeCopy(barriers,
+      contextState.graphicsCommandListSplitBarrierTracker, image);
+  else
+    contextState.resourceStates.useTextureAsCopyDestinationForWholeCopy(barriers,
+      contextState.graphicsCommandListSplitBarrierTracker, image);
+  barriers.execute(contextState.cmdBuffer);
+
+  D3D12_TEXTURE_COPY_LOCATION textureLocation = {};
+  textureLocation.pResource = image->getHandle();
+  textureLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  textureLocation.SubresourceIndex = 0;
+  D3D12_TEXTURE_COPY_LOCATION bufferLocation = {};
+  bufferLocation.pResource = buffer;
+  bufferLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  bufferLocation.PlacedFootprint = footprint;
+  if (toBuffer)
+    contextState.cmdBuffer.copyTexture(&bufferLocation, 0, 0, 0, &textureLocation, nullptr);
+  else
+    contextState.cmdBuffer.copyTexture(&textureLocation, 0, 0, 0, &bufferLocation, nullptr);
+
+  barriers.transition(buffer, SubresourceIndex::make(0), bufferState, D3D12_RESOURCE_STATE_COMMON);
+  if (!toBuffer)
+    contextState.resourceStates.finishUseTextureAsCopyDestinationForWholeCopy(barriers,
+      contextState.graphicsCommandListSplitBarrierTracker, image);
+  barriers.execute(contextState.cmdBuffer);
+  image->updateLastFrameAccess(self.back.frameProgress);
+  dirtyTextureState(image);
+}
+
+void DeviceContext::ExecutionContext::queueExternalFence(ID3D12Fence *fence, uint64_t value, bool wait)
+{
+  ComPtr<ID3D12Fence> retained;
+  retained.Attach(fence);
+  auto* queue = device.getGraphicsCommandQueue();
+  if (wait) DX12_CHECK_RESULT(queue->Wait(fence, value));
+  else DX12_CHECK_RESULT(queue->Signal(fence, value));
 }
 
 void DeviceContext::ExecutionContext::resolveMultiSampleImage(Image *src, Image *dst)

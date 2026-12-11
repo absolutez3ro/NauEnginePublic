@@ -79,6 +79,15 @@ set_target_properties(${TargetName} PROPERTIES
 )
 
 if(WIN32)
+  if(NAU_ENABLE_MGPU)
+    add_custom_command(TARGET ${TargetName} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TargetName}>/Shaders/DOF"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/content/shaders/src/dof_pipeline.hlsl"
+        "$<TARGET_FILE_DIR:${TargetName}>/Shaders/DOF/dof_pipeline.hlsl"
+      VERBATIM
+    )
+  endif()
   option(NAU_TEST_CAMERA_PREVIEW_DX12 "Build the camera preview regression for a Windows DX12 graphics session" OFF)
   if(NAU_TEST_CAMERA_PREVIEW_DX12)
     if(BUILD_SHARED_LIBS)
