@@ -26,21 +26,23 @@
 
 #pragma once
 
+#include <array>
 #include <vector>
 
 #include "CCStdC.h"
 #include "base/CCEventListenerCustom.h"
 #include "nau/3d/dag_drv3d.h"
-#include "nau/3d/ui_draw_frame.h"
+#include "nau/3d/dag_renderStates.h"
 #include "renderer/backend/CommandBuffer.h"
 #include "renderer/backend/Macros.h"
 DAGOR_CC_BACKEND_BEGIN
-extern thread_local nau::ui::DrawFrame* captureFrame;
 
 class BufferNau;
 class RenderPipelineNau;
 class ProgramNau;
 class DepthStencilStateNau;
+class FrameRecorder;
+class Texture2DNau;
 
 
 /**
@@ -176,15 +178,28 @@ private:
         unsigned int h = 0;
     };
 
-    void recordBatch(cocos2d::backend::PrimitiveType type, size_t start, size_t count, bool indexed);
-    std::array<int, 4> captureClip{};
-    bool captureClipped = false;
-    void prepareDrawing();
+    /// Draws on GPU0 and records the draw for GPU1, as the target of the pass asks (capture_nau.h).
+    void draw(cocos2d::backend::PrimitiveType primitiveType, std::size_t first, std::size_t count, bool indexed);
+    shaders::RenderState describeState() const;
+    void drawOnGpu0(const shaders::RenderState& state, cocos2d::backend::PrimitiveType primitiveType, std::size_t first,
+                    int primitives, bool indexed);
+    void recordDraw(FrameRecorder& recorder, const shaders::RenderState& state,
+                    cocos2d::backend::PrimitiveType primitiveType, std::size_t first, int primitives, bool indexed);
+    /// The scissor rectangle of cocos (OpenGL window coordinates) in the coordinates of d3d::setscissor.
+    std::array<int, 4> scissorRect() const;
+    bool drawsOnGpu0() const;
     void bindVertexBuffer() const;
     void bindIndexBuffer() const;
     void cleanResources();
     void updateDepthTexture();
     void applyRenderPassDescriptor(const cocos2d::backend::RenderPassDescriptor& descirptor);
+
+    enum class DepthTarget
+    {
+        None,
+        Internal,
+        Attachment
+    };
 
 
     Texture* _depthTarget = nullptr;
@@ -198,6 +213,14 @@ private:
     cocos2d::backend::Winding _winding = cocos2d::backend::Winding::COUNTER_CLOCK_WISE;
     DepthStencilStateNau* _depthStencilStateGL = nullptr;
     Viewport _viewPort;
+
+    // Targets of the pass, as GPU0 sets them. A null color target is the target cocos renders the frame into.
+    Texture2DNau* m_colorTarget = nullptr;
+    DepthTarget m_depthTarget = DepthTarget::None;
+    Texture2DNau* m_depthAttachment = nullptr;
+
+    bool m_scissorEnabled = false;
+    float m_scissor[4] = {};
     math::IVector2 _bbSize = {0,0};
 
     eastl::vector<eastl::pair<shaders::RenderState, shaders::DriverRenderStateId>> cachedRS;

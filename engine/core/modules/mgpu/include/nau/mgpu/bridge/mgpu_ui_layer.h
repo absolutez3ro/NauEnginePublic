@@ -112,7 +112,7 @@ namespace nau::mgpu::ui_layer
     struct Status
     {
         bool requested = false; // the switch below (M+U, NAU_UI_GPU1)
-        bool attempted = false; // GPU1 was tried (once, when the layer is first requested)
+        bool attempted = false; // GPU1 was tried (when the layer is first requested, again after GPU1 was lost)
         bool ready = false; // GPU1 has its device, queues and shared textures
         bool drawsCocos = false;  // displayed layer contains the Cocos draw commands
         bool drawsImGui = false; // this frame Nau shows the ImGui frame drawn by GPU1, GPU0 does not draw ImGui
@@ -120,6 +120,7 @@ namespace nau::mgpu::ui_layer
         char primaryAdapter[128] = {};
         char secondaryAdapter[128] = {};
         char lastError[256] = {};
+        char cocosRejection[128] = {}; // why GPU0 draws cocos of this frame itself (empty: GPU1 can draw it)
         float layersPerSecond = 0; // layers of GPU1 shown per second (last report period)
         float framesPerSecond = 0; // Nau frames per second over the same period
         float latencyMs = 0; // submit on GPU1 -> layer in local memory of GPU0
@@ -159,6 +160,12 @@ namespace nau::mgpu::ui_layer
         /// (nothing submitted) otherwise. With FrameDesc::waitForResult it also waits until the layer is in local
         /// memory of GPU0.
         bool submit(const FrameDesc& frame);
+        /// A cocos frame GPU1 does not draw into the layer (submit() returned false, or the frame was not shown): GPU1
+        /// still applies its texture work, so its copies of the cocos textures stay those of GPU0.
+        bool submitCocosTextures(const nau::ui::DrawFrame& frame);
+        /// Session of GPU1's copies of the cocos textures: a frame recorded for another session is not drawn. Changes
+        /// whenever GPU1 has dropped them (initialization, a failed frame); 0 while the renderer is not ready.
+        uint64_t cocosSession() const;
 
         /// Non-blocking. The newest layer that has arrived in local memory of GPU0 and was not handed out yet; older
         /// ones are dropped. The slot stays reserved until release(): the caller's copy must have executed by then.
@@ -189,6 +196,8 @@ namespace nau::mgpu::ui_layer
         bool isReady() const { return false; }
         void shutdown() {}
         bool submit(const FrameDesc&) { return false; }
+        bool submitCocosTextures(const nau::ui::DrawFrame&) { return false; }
+        uint64_t cocosSession() const { return 0; }
         bool takeReady(ReadyLayer&) { return false; }
         void release(uint32_t) {}
         const char* lastError() const { return "Mgpu is not linked (NAU_ENABLE_MGPU is off)"; }

@@ -36,6 +36,14 @@ namespace nau::ui
         virtual void update() = 0;
         virtual void update(float dt) = 0;
         virtual void render(BaseTexture* backBuffer) = 0;
+        /**
+         * @brief Records the cocos frame of this update for the second GPU instead of drawing it into the frame target
+         * (passes into cocos textures are drawn on GPU0 as well). Every recorded frame must reach the second GPU:
+         * frame.rejection set means GPU0 has to draw this frame itself (render()), its texture work still goes there.
+         *
+         * @param frame frame.session, width and height are set by the caller.
+         * @return false when nothing was recorded.
+         */
         virtual bool captureDrawFrame(DrawFrame& frame)
         {
             return false;

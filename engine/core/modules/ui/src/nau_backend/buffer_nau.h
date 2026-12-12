@@ -76,19 +76,34 @@ public:
      * Get buffer object.
      * @return Buffer object.
      */
-    nau::ui::DrawBytes shadow;
-    bool pendingUpload = false;
-    inline Sbuffer* getHandler()
+    /// The buffer of GPU0. Writes made while a frame was recorded for GPU1 (capture_nau.h) reach it here, the first
+    /// time GPU0 draws from the buffer again.
+    Sbuffer* getHandler();
+
+    /// The contents as cocos last wrote them, up to the end of the last write. The UI layer of GPU1 replays draws from
+    /// them; they are kept for every buffer: Nau's dynamic buffers are write-only upload memory and cannot be read back.
+    const nau::ui::DrawBytes& contents() const
     {
-        if (pendingUpload)
-        {
-            _buffer->updateData(0, shadow.size(), shadow.data(), VBLOCK_WRITEONLY);
-            pendingUpload = false;
-        }
-        return _buffer;
+        return m_contents;
+    }
+    /// Changes with every write.
+    uint64_t version() const
+    {
+        return m_version;
     }
 
+    // FrameRecorder: where this version of the contents is in the frame being recorded.
+    uint64_t recordedFrame = 0;
+    uint64_t recordedVersion = 0;
+    nau::ui::DrawData recordedData;
+
 private:
+    void write(const void* data, std::size_t offset, std::size_t size);
+
+    nau::ui::DrawBytes m_contents;
+    uint64_t m_version = 0;
+    bool m_pendingUpload = false;
+
 #if CC_ENABLE_CACHE_TEXTURE_DATA
     void reloadBuffer();
     void fillBuffer(void* data, std::size_t offset, std::size_t size);

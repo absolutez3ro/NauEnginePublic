@@ -26,7 +26,9 @@
 
 #include "texture_nau.h"
 
-#include <atomic>
+#include <algorithm>
+#include <cstring>
+#include <mutex>
 
 #include "base/CCDirector.h"
 #include "base/CCEventDispatcher.h"
@@ -39,82 +41,130 @@
 
 DAGOR_CC_BACKEND_BEGIN
 
-bool requiresConversion(cocos2d::backend::PixelFormat format)
+namespace
 {
-    switch (format)
+    bool requiresConversion(cocos2d::backend::PixelFormat format)
     {
-        case cocos2d::backend::PixelFormat::RGBA4444:
-        case cocos2d::backend::PixelFormat::RGB888:
-            return true;
-        default:
-            return false;
+        switch (format)
+        {
+            case cocos2d::backend::PixelFormat::RGBA4444:
+            case cocos2d::backend::PixelFormat::RGB888:
+            case cocos2d::backend::PixelFormat::RGB5A1:
+                return true;
+            default:
+                return false;
+        }
     }
-}
-eastl::unique_ptr<uint8_t[]> convertData(cocos2d::backend::PixelFormat format, uint8_t* data, std::size_t width, std::size_t height)
-{
-    switch (format)
+
+    // cocos pixels (OpenGL packing) in the layout of the TEXFMT the texture is created with (utils_nau.h toNauTypes).
+    eastl::unique_ptr<uint8_t[]> convertData(cocos2d::backend::PixelFormat format, const uint8_t* data, std::size_t width, std::size_t height)
     {
-        case cocos2d::backend::PixelFormat::RGBA4444:
+        const std::size_t count = width * height;
+        switch (format)
         {
-            struct element
+            case cocos2d::backend::PixelFormat::RGBA4444:
             {
-                std::byte r : 4;
-                std::byte g : 4;
-                std::byte b : 4;
-                std::byte a : 4;
-            };
-            eastl::unique_ptr<uint8_t[]> newData{new uint8_t[width * height * sizeof(element)]};
-
-            memcpy_s(newData.get(), width * height * sizeof(element), data, width * height * sizeof(element));
-
-            element* newElements = reinterpret_cast<element*>(newData.get());
-
-            for (int i = 0; i < width * height; ++i)
-            {
-                std::byte a = newElements[i].a;
-                newElements[i].a = newElements[i].r;
-                newElements[i].r = newElements[i].g;
-                newElements[i].g = newElements[i].b;
-                newElements[i].b = a;
+                // GL_UNSIGNED_SHORT_4_4_4_4 (R in the high bits, A in the low) -> B4G4R4A4 (B in the low bits, A in the high).
+                eastl::unique_ptr<uint8_t[]> converted{new uint8_t[count * 2]};
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    uint16_t v;
+                    std::memcpy(&v, data + i * 2, 2);
+                    v = uint16_t(((v & 0xFu) << 12) | (v >> 4));
+                    std::memcpy(converted.get() + i * 2, &v, 2);
+                }
+                return converted;
             }
-            return std::move(newData);
-        }
-
-        case cocos2d::backend::PixelFormat::RGB888:
-        {
-            struct element
+            case cocos2d::backend::PixelFormat::RGB5A1:
             {
-                uint8_t r : 8;
-                uint8_t g : 8;
-                uint8_t b : 8;
-                uint8_t a : 8;
-            };
-            eastl::unique_ptr<uint8_t[]> newData{new uint8_t[width * height * sizeof(element)]};
-
-            for (int i = 0; i < width * height; ++i)
-            {
-                newData[i * 4] = data[i * 3];
-                newData[i * 4 + 1] = data[i * 3 + 1];
-                newData[i * 4 + 2] = data[i * 3 + 2];
-                newData[i * 4 + 3] = 1;
+                // GL_UNSIGNED_SHORT_5_5_5_1 (R in the high bits, A in bit 0) -> B5G5R5A1 (B in the low bits, A in bit 15).
+                eastl::unique_ptr<uint8_t[]> converted{new uint8_t[count * 2]};
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    uint16_t v;
+                    std::memcpy(&v, data + i * 2, 2);
+                    v = uint16_t((v >> 1) | ((v & 1u) << 15));
+                    std::memcpy(converted.get() + i * 2, &v, 2);
+                }
+                return converted;
             }
-
-            return std::move(newData);
+            case cocos2d::backend::PixelFormat::RGB888:
+            {
+                eastl::unique_ptr<uint8_t[]> converted{new uint8_t[count * 4]};
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    converted[i * 4] = data[i * 3];
+                    converted[i * 4 + 1] = data[i * 3 + 1];
+                    converted[i * 4 + 2] = data[i * 3 + 2];
+                    converted[i * 4 + 3] = 255;
+                }
+                return converted;
+            }
+            default:
+                return nullptr;
         }
-        default:
-            return nullptr;
     }
-}
+
+    template <size_t dataLength>
+    void writeDataToTexture(Texture* texture, const uint8_t* data,  //
+                            eastl::optional<int> layer,
+                            std::size_t level,
+                            std::size_t width,
+                            std::size_t height,
+                            std::size_t xoffset,
+                            std::size_t yoffset)
+    {
+        struct element
+        {
+            std::byte data[dataLength];
+        };
+
+        auto image = LockedImage<Image2DView<element>>::lock_texture(texture, layer, level, TEXLOCK_WRITE);
+        for (std::size_t row = yoffset; row < yoffset + height; ++row)
+        {
+            image.writeElems(eastl::span(reinterpret_cast<const element*>(data) + (row - yoffset) * width, width), row, xoffset, width);
+        }
+    }
+
+    void writeTexture(Texture* texture, const uint8_t* data, eastl::optional<int> layer, std::size_t level, std::size_t width,
+                      std::size_t height, std::size_t xoffset, std::size_t yoffset)
+    {
+        ::TextureInfo info;
+        texture->getinfo(info, int(level));
+        const auto& desc = get_tex_format_desc(info.cflg & TEXFMT_MASK);
+        switch (desc.bytesPerElement)
+        {
+            case 1:
+                writeDataToTexture<1>(texture, data, layer, level, width, height, xoffset, yoffset);
+                break;
+            case 2:
+                writeDataToTexture<2>(texture, data, layer, level, width, height, xoffset, yoffset);
+                break;
+            case 4:
+                writeDataToTexture<4>(texture, data, layer, level, width, height, xoffset, yoffset);
+                break;
+            case 8:
+                writeDataToTexture<8>(texture, data, layer, level, width, height, xoffset, yoffset);
+                break;
+            case 16:
+                writeDataToTexture<16>(texture, data, layer, level, width, height, xoffset, yoffset);
+                break;
+            default:
+                NAU_FAILURE_ALWAYS("Unsupported format {}.", get_tex_format_name(desc.dagorTextureFormat));
+                break;
+        }
+    }
+}  // namespace
 
 void TextureInfoNau::applySamplerDescriptor(const cocos2d::backend::SamplerDescriptor& descriptor)
 {
-    sampler = d3d::create_sampler(
-        {cocos_utils::toNauMipMapMode(descriptor.minFilter),
-         cocos_utils::toNauFilter(descriptor.minFilter),
-         cocos_utils::toNauFilter(descriptor.magFilter),
-         false,
-         cocos_utils::toNauAddressMode(descriptor.sAddressMode),
-         cocos_utils::toNauAddressMode(descriptor.tAddressMode)});
+    samplerInfo = {};
+    samplerInfo.mip_map_mode = cocos_utils::toNauMipMapMode(descriptor.minFilter);
+    samplerInfo.filter_min_mode = cocos_utils::toNauFilter(descriptor.minFilter);
+    samplerInfo.filter_mag_mode = cocos_utils::toNauFilter(descriptor.magFilter);
+    samplerInfo.address_mode_u = cocos_utils::toNauAddressMode(descriptor.sAddressMode);
+    samplerInfo.address_mode_v = cocos_utils::toNauAddressMode(descriptor.tAddressMode);
+    sampler = d3d::create_sampler(samplerInfo);
 }
 
 Texture2DNau::Texture2DNau(const cocos2d::backend::TextureDescriptor& descriptor) :
@@ -125,82 +175,88 @@ Texture2DNau::Texture2DNau(const cocos2d::backend::TextureDescriptor& descriptor
 
 void Texture2DNau::updateTextureDescriptor(const cocos2d::backend::TextureDescriptor& descriptor)
 {
-    shadow.reset();
     TextureBackend::updateTextureDescriptor(descriptor);
     _textureInfo.format = cocos_utils::toNauTypes(descriptor.textureFormat);
-    _textureInfo.mipmapNum = descriptor.mipmapNum;
+    // 0 would ask Nau for the full chain, which nothing fills: a render target sampled smaller than its size would read
+    // the empty levels. cocos passes the number of levels it uploads.
+    _textureInfo.mipmapNum = std::max<uint32_t>(1, descriptor.mipmapNum);
 
     updateSamplerDescriptor(descriptor.samplerDescriptor);
 
-    if (_textureInfo.texture)
+    destroyTexture();
     {
-        _textureInfo.texture->destroy();
-    }
-    auto flags = cocos_utils::toNauTypes(_textureFormat) | TEXCF_CLEAR_ON_CREATE;
-
-    if (descriptor.textureUsage == cocos2d::backend::TextureUsage::RENDER_TARGET)
-    {
-        flags |= TEXCF_RTARGET;
-    }
-    else
-    {
-        flags |= TEXCF_DYNAMIC;
+        // Another texture for GPU1: a new id, nothing sent yet.
+        std::lock_guard lock{mirrorMutex()};
+        releaseMirror(m_mirror);
+        m_mirror = {};
+        m_mirror.id = newMirrorTextureId();
     }
 
     if (_width * _height == 0)
     {
-        _textureInfo.texture = nullptr;
         return;
     }
 
-    _textureInfo.texture = d3d::create_tex(nullptr, _width, _height,
-                                           flags,
-                                           _textureInfo.mipmapNum);
+    auto flags = cocos_utils::toNauTypes(_textureFormat) | TEXCF_CLEAR_ON_CREATE;
+    flags |= isRenderTarget() ? TEXCF_RTARGET : TEXCF_DYNAMIC;
+    _textureInfo.texture = d3d::create_tex(nullptr, _width, _height, flags, _textureInfo.mipmapNum);
 }
 
-Texture2DNau::~Texture2DNau()
+void Texture2DNau::destroyTexture()
 {
     if (_textureInfo.texture)
     {
         _textureInfo.texture->destroy();
+        _textureInfo.texture = nullptr;
     }
-    _textureInfo.texture = 0;
+}
+
+Texture2DNau::~Texture2DNau()
+{
+    destroyTexture();
+    std::lock_guard lock{mirrorMutex()};
+    releaseMirror(m_mirror);
 }
 
 void Texture2DNau::updateSamplerDescriptor(const cocos2d::backend::SamplerDescriptor& sampler)
 {
-    using Filter = cocos2d::backend::SamplerFilter;
-    using Address = cocos2d::backend::SamplerAddressMode;
-    supportsReplaySampler = sampler.minFilter == Filter::LINEAR && sampler.magFilter == Filter::LINEAR &&
-        sampler.sAddressMode == Address::CLAMP_TO_EDGE && sampler.tAddressMode == Address::CLAMP_TO_EDGE;
     _textureInfo.applySamplerDescriptor(sampler);
 }
 
-template <size_t dataLength = 4>
-void writeDataToTexture(Texture* texture, uint8_t* data,  //
-                        eastl::optional<int> layer,
-                        std::size_t level,
-                        std::size_t width,
-                        std::size_t height,
-                        std::size_t xoffset,
-                        std::size_t yoffset)
+nau::ui::DrawTextureDesc Texture2DNau::mirrorDesc() const
 {
-    struct element
-    {
-        std::byte data[dataLength];
-    };
+    nau::ui::DrawTextureDesc desc;
+    desc.id = m_mirror.id;
+    desc.format = uint32_t(_textureInfo.format) & TEXFMT_MASK;
+    desc.width = uint32_t(_width);
+    desc.height = uint32_t(_height);
+    desc.mipLevels = _textureInfo.mipmapNum;
+    desc.renderTarget = isRenderTarget();
+    return desc;
+}
 
-    auto image = LockedImage<Image2DView<element>>::lock_texture(texture, layer, level, TEXLOCK_WRITE);
-    for (int row = yoffset; row < yoffset + height; ++row)
+uint32_t Texture2DNau::bytesPerPixel() const
+{
+    return get_tex_format_desc(uint32_t(_textureInfo.format) & TEXFMT_MASK).bytesPerElement;
+}
+
+void Texture2DNau::noteGpu0Pass(bool recorded)
+{
+    std::lock_guard lock{mirrorMutex()};
+    m_mirror.drawnOnGpu0 = true;
+    if (!recorded)
     {
-        image.writeElems(eastl::span(reinterpret_cast<element*>(data) + (row - yoffset) * width, width), row, xoffset, width);
+        ++m_mirror.gpu0Draws;
     }
 }
 
-void Texture2DNau::updateData(uint8_t* data, std::size_t width, std::size_t height, std::size_t level)
+void Texture2DNau::writePixels(uint8_t* data, std::size_t level, std::size_t x, std::size_t y, std::size_t width, std::size_t height)
 {
-    ::TextureInfo info;
-    _textureInfo.texture->getinfo(info, level);
+    if (!_textureInfo.texture || !width || !height)
+    {
+        return;
+    }
+
     eastl::unique_ptr<uint8_t[]> convertedData;
     if (requiresConversion(_textureFormat))
     {
@@ -208,85 +264,48 @@ void Texture2DNau::updateData(uint8_t* data, std::size_t width, std::size_t heig
         data = convertedData.get();
     }
 
-    if (!level)
-        rememberPixels(0, 0, width, height, data);
-    const auto& desc = get_tex_format_desc(info.cflg & TEXFMT_MASK);
-    switch (desc.bytesPerElement)
-    {
-        case 1:
-            writeDataToTexture<1>(_textureInfo.texture, data, eastl::nullopt, level, width, height, 0, 0);
-            break;
-        case 2:
-            writeDataToTexture<2>(_textureInfo.texture, data, eastl::nullopt, level, width, height, 0, 0);
-            break;
-        case 3:
-            writeDataToTexture<3>(_textureInfo.texture, data, eastl::nullopt, level, width, height, 0, 0);
-            break;
-        case 4:
-            writeDataToTexture<4>(_textureInfo.texture, data, eastl::nullopt, level, width, height, 0, 0);
-            break;
-        case 5:
-            writeDataToTexture<5>(_textureInfo.texture, data, eastl::nullopt, level, width, height, 0, 0);
-            break;
-        case 16:
-            writeDataToTexture<16>(_textureInfo.texture, data, eastl::nullopt, level, width, height, 0, 0);
-            break;
-        default:
-            NAU_FAILURE_ALWAYS("Unsupported formate {}.", get_tex_format_name(desc.dagorTextureFormat));
-            break;
-    }
-}
+    writeTexture(_textureInfo.texture, data, eastl::nullopt, level, width, height, x, y);
 
-void Texture2DNau::rememberPixels(size_t x, size_t y, size_t w, size_t h, const uint8_t* data)
-{
-    using F = cocos2d::backend::PixelFormat;
-    if (!data || x + w > _width || y + h > _height)
+    // GPU1 receives the same write: inline if the frame being recorded already uses the texture, else with the next
+    // frame that does. A texture GPU1 does not hold yet is sent whole then, the write is not kept.
+    std::lock_guard lock{mirrorMutex()};
+    auto& mirror = m_mirror;
+    mirror.writtenLevels |= 1u << level;
+    if (mirror.session == 0 || mirror.resend)
     {
-        shadow.reset();
         return;
     }
-    if (!shadow)
+
+    TextureMirrorWrite write;
+    write.level = uint32_t(level);
+    write.x = uint32_t(x);
+    write.y = uint32_t(y);
+    write.width = uint32_t(width);
+    write.height = uint32_t(height);
+    const size_t bytes = width * height * bytesPerPixel();
+    write.pixels.assign(data, data + bytes);
+
+    if (auto* recorder = FrameRecorder::current(); recorder && recorder->recordWrite(mirror, std::move(write)))
     {
-        shadow = std::make_shared<nau::ui::DrawTexture>();
-        shadow->width = _width;
-        shadow->height = _height;
-        shadow->rgba.resize(size_t(_width) * _height * 4);
+        return;
     }
-    else if (shadow.use_count() > 1)
-        shadow = std::make_shared<nau::ui::DrawTexture>(*shadow);
-    static std::atomic<uint64_t> nextRevision{1};
-    shadow->revision = nextRevision.fetch_add(1, std::memory_order_relaxed);
-    for (size_t row = 0; row < h; ++row)
+
+    // Writes since the last frame that used the texture. Past the size of the texture, sending it whole is cheaper.
+    const size_t textureBytes = size_t(_width) * _height * bytesPerPixel();
+    if (mirror.pendingBytes + bytes > textureBytes)
     {
-        auto* dst = shadow->rgba.data() + ((y + row) * _width + x) * 4;
-        if (_textureFormat == F::RGBA8888 || _textureFormat == F::RGB888)
-        {
-            memcpy(dst, data + row * w * 4, w * 4);
-            continue;
-        }
-        for (size_t col = 0; col < w; ++col, dst += 4)
-        {
-            const size_t i = row * w + col;
-            if (_textureFormat == F::A8)
-            {
-                dst[0] = dst[1] = dst[2] = 0;
-                dst[3] = data[i];
-            }
-            else if (_textureFormat == F::I8 || _textureFormat == F::AI88)
-            {
-                const bool pair = _textureFormat == F::AI88;
-                dst[0] = data[pair ? 2 * i : i];
-                dst[1] = pair ? data[2 * i + 1] : 0;
-                dst[2] = 0;
-                dst[3] = 255;
-            }
-            else
-            {
-                shadow.reset();
-                return;
-            }
-        }
+        mirror.pending.clear();
+        mirror.pendingBytes = 0;
+        mirror.resend = true;
+        return;
     }
+    mirror.pendingBytes += bytes;
+    mirror.pending.push_back(std::move(write));
+}
+
+void Texture2DNau::updateData(uint8_t* data, std::size_t width, std::size_t height, std::size_t level)
+{
+    writePixels(data, level, 0, 0, width, height);
 }
 
 void Texture2DNau::updateCompressedData(uint8_t* data, std::size_t width, std::size_t height, std::size_t dataLen, std::size_t level)
@@ -296,43 +315,7 @@ void Texture2DNau::updateCompressedData(uint8_t* data, std::size_t width, std::s
 
 void Texture2DNau::updateSubData(std::size_t xoffset, std::size_t yoffset, std::size_t width, std::size_t height, std::size_t level, uint8_t* data)
 {
-    ::TextureInfo info;
-    _textureInfo.texture->getinfo(info, level);
-
-    eastl::unique_ptr<uint8_t[]> convertedData;
-    if (requiresConversion(_textureFormat))
-    {
-        convertedData = convertData(_textureFormat, data, width, height);
-        data = convertedData.get();
-    }
-
-    if (!level)
-        rememberPixels(xoffset, yoffset, width, height, data);
-    const auto& desc = get_tex_format_desc(info.cflg & TEXFMT_MASK);
-    switch (desc.bytesPerElement)
-    {
-        case 1:
-            writeDataToTexture<1>(_textureInfo.texture, data, eastl::nullopt, level, width, height, xoffset, yoffset);
-            break;
-        case 2:
-            writeDataToTexture<2>(_textureInfo.texture, data, eastl::nullopt, level, width, height, xoffset, yoffset);
-            break;
-        case 3:
-            writeDataToTexture<3>(_textureInfo.texture, data, eastl::nullopt, level, width, height, xoffset, yoffset);
-            break;
-        case 4:
-            writeDataToTexture<4>(_textureInfo.texture, data, eastl::nullopt, level, width, height, xoffset, yoffset);
-            break;
-        case 5:
-            writeDataToTexture<5>(_textureInfo.texture, data, eastl::nullopt, level, width, height, xoffset, yoffset);
-            break;
-        case 16:
-            writeDataToTexture<16>(_textureInfo.texture, data, eastl::nullopt, level, width, height, xoffset, yoffset);
-            break;
-        default:
-            NAU_FAILURE_ALWAYS("Unsupported formate {}.", get_tex_format_name(desc.dagorTextureFormat));
-            break;
-    }
+    writePixels(data, level, xoffset, yoffset, width, height);
 }
 
 void Texture2DNau::updateCompressedSubData(std::size_t xoffset, std::size_t yoffset, std::size_t width, std::size_t height, std::size_t dataLen, std::size_t level, uint8_t* data)
@@ -343,12 +326,33 @@ void Texture2DNau::updateCompressedSubData(std::size_t xoffset, std::size_t yoff
 void Texture2DNau::apply(int index) const
 {
     d3d::settex(index, _textureInfo.texture);
-    d3d::set_sampler(STAGE_PS, 0, _textureInfo.sampler);
+    d3d::set_sampler(STAGE_PS, index, _textureInfo.sampler);
 }
 
 void Texture2DNau::generateMipmaps()
 {
+    if (!_textureInfo.texture)
+    {
+        return;
+    }
     _textureInfo.texture->generateMips();
+
+    std::lock_guard lock{mirrorMutex()};
+    auto& mirror = m_mirror;
+    // The levels below the first are generated now: their uploads are overwritten.
+    mirror.writtenLevels &= 1u;
+    mirror.mipsGenerated = true;
+    if (mirror.session == 0 || mirror.resend)
+    {
+        return;
+    }
+    TextureMirrorWrite write;
+    write.generateMips = true;
+    if (auto* recorder = FrameRecorder::current(); recorder && recorder->recordWrite(mirror, std::move(write)))
+    {
+        return;
+    }
+    mirror.pending.push_back(std::move(write));
 }
 
 void Texture2DNau::getBytes(std::size_t x, std::size_t y, std::size_t width, std::size_t height, bool flipImage, std::function<void(const unsigned char*, std::size_t, std::size_t)> callback)
@@ -377,7 +381,7 @@ void TextureCubeNau::updateTextureDescriptor(const cocos2d::backend::TextureDesc
 {
     TextureBackend::updateTextureDescriptor(descriptor);
     _textureInfo.format = cocos_utils::toNauTypes(descriptor.textureFormat);
-    _textureInfo.mipmapNum = descriptor.mipmapNum;
+    _textureInfo.mipmapNum = std::max<uint32_t>(1, descriptor.mipmapNum);
 
     updateSamplerDescriptor(descriptor.samplerDescriptor);
 
@@ -406,46 +410,19 @@ void TextureCubeNau::updateSamplerDescriptor(const cocos2d::backend::SamplerDesc
 void TextureCubeNau::apply(int index) const
 {
     d3d::settex(index, _textureInfo.texture);
-    d3d::set_sampler(STAGE_PS, 0, _textureInfo.sampler);
+    d3d::set_sampler(STAGE_PS, index, _textureInfo.sampler);
 }
 
 void TextureCubeNau::updateFaceData(cocos2d::backend::TextureCubeFace side, void* data)
 {
-    ::TextureInfo info;
-    _textureInfo.texture->getinfo(info);
-
+    auto* pixels = static_cast<uint8_t*>(data);
     eastl::unique_ptr<uint8_t[]> convertedData;
     if (requiresConversion(_textureFormat))
     {
-        convertedData = convertData(_textureFormat, reinterpret_cast<uint8_t*>(data), _width, _height);
-        data = convertedData.get();
+        convertedData = convertData(_textureFormat, pixels, _width, _height);
+        pixels = convertedData.get();
     }
-
-    const auto& desc = get_tex_format_desc(info.cflg & TEXFMT_MASK);
-    switch (desc.bytesPerElement)
-    {
-        case 1:
-            writeDataToTexture<1>(_textureInfo.texture, (uint8_t*)data, uint32_t(side), 0, _width, _height, 0, 0);
-            break;
-        case 2:
-            writeDataToTexture<2>(_textureInfo.texture, (uint8_t*)data, uint32_t(side), 0, _width, _height, 0, 0);
-            break;
-        case 3:
-            writeDataToTexture<3>(_textureInfo.texture, (uint8_t*)data, uint32_t(side), 0, _width, _height, 0, 0);
-            break;
-        case 4:
-            writeDataToTexture<4>(_textureInfo.texture, (uint8_t*)data, uint32_t(side), 0, _width, _height, 0, 0);
-            break;
-        case 5:
-            writeDataToTexture<5>(_textureInfo.texture, (uint8_t*)data, uint32_t(side), 0, _width, _height, 0, 0);
-            break;
-        case 16:
-            writeDataToTexture<16>(_textureInfo.texture, (uint8_t*)data, uint32_t(side), 0, _width, _height, 0, 0);
-            break;
-        default:
-            NAU_FAILURE_ALWAYS("Unsupported formate {}.", get_tex_format_name(desc.dagorTextureFormat));
-            break;
-    }
+    writeTexture(_textureInfo.texture, pixels, int(side), 0, _width, _height, 0, 0);
 }
 
 void TextureCubeNau::getBytes(std::size_t x, std::size_t y, std::size_t width, std::size_t height, bool flipImage, std::function<void(const unsigned char*, std::size_t, std::size_t)> callback)

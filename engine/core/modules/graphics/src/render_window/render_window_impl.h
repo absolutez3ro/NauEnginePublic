@@ -19,6 +19,7 @@
     #include <EASTL/array.h>
 
     #include "nau/3d/dag_resPtr.h"
+    #include "nau/3d/ui_draw_frame.h"
     #include "nau/mgpu/bridge/mgpu_bridge.h"
     #include "nau/mgpu/bridge/mgpu_ui_layer.h"
     #include "nau/osApiWrappers/dag_events.h"
@@ -212,7 +213,8 @@ namespace nau::render
             bool requested = false; // NAU_UI_GPU1=1
             bool synchronous = false; // NAU_UI_GPU1_SYNC=1
             // NAU_UI_GPU1_CACHE=1: a frame whose UI is the same as the last one handed to GPU1 (hash of the ImGui
-            // draw data and the layer size) is not drawn or transferred again; the texture keeps the layer.
+            // draw data, the cocos frame and the layer size) is not drawn or transferred again; the texture keeps the
+            // layer.
             bool cacheUnchanged = false;
             bool hasSubmittedHash = false;
             uint64_t lastSubmittedHash = 0;
@@ -220,12 +222,19 @@ namespace nau::render
             // NAU_UI_GPU1_QUEUE=shared (default) / own / high: the queues the layer uses on GPU1 and GPU0, see
             // nau::mgpu::ui_layer::QueueMode.
             nau::mgpu::ui_layer::QueueMode queueMode = nau::mgpu::ui_layer::QueueMode::Shared;
-            bool initAttempted = false; // the second GPU is tried once
+            bool initAttempted = false; // the second GPU was tried
+            // After GPU1 was lost (device removed) the bridge is initialized again, at most every few seconds; a GPU1
+            // that was never available is not tried again.
+            bool wasReady = false;
+            std::chrono::steady_clock::time_point nextInitAttempt;
             // M+U switches the layer at run time. The texture keeps the last layer of the previous switch-on, and
             // layers drawn before switching off may still arrive: neither may be shown after switching on again.
             bool wasRequested = false;
             uint64_t firstFrameOfRequest = 0;
             nau::mgpu::ui_layer::LayerRenderer renderer;
+            // The cocos frame of this update recorded for GPU1; kept to reuse its memory.
+            nau::ui::DrawFrame cocosFrame;
+            const char* reportedCocosRejection = nullptr;
 
             // Nau's copy of the layer of GPU1, TEXFMT_R8G8B8A8 | TEXCF_RTARGET (R8G8B8A8_UNORM, the format of the
             // bridge), window size.

@@ -27,12 +27,13 @@
 #include "buffer_nau.h"
 
 #include <cassert>
+#include <cstring>
 
 #include "base/CCDirector.h"
 #include "base/CCEventDispatcher.h"
 #include "base/CCEventType.h"
 #include "base/ccMacros.h"
-#include "command_buffer_nau.h"
+#include "capture_nau.h"
 
 DAGOR_CC_BACKEND_BEGIN
 
@@ -99,29 +100,44 @@ void BufferNau::updateData(void* data, std::size_t size)
 {
     NAU_ASSERT(size && size <= _size);
 
-    shadow.resize(size);
-    memcpy(shadow.data(), data, size);
-    if (captureFrame || pendingUpload)
-    {
-        pendingUpload = true;
-        return;
-    }
-    _buffer->updateData(0, size, data, VBLOCK_WRITEONLY);
+    // A full update: what lies behind `size` is no longer drawn from.
+    m_contents.resize(size);
+    write(data, 0, size);
 }
 
 void BufferNau::updateSubData(void* data, std::size_t offset, std::size_t size)
 {
-    NAU_ASSERT(size && size <= _size);
+    NAU_ASSERT(size && offset + size <= _size);
 
-    if (shadow.size() < offset + size)
-        shadow.resize(offset + size);
-    memcpy(shadow.data() + offset, data, size);
-    if (captureFrame || pendingUpload)
+    if (m_contents.size() < offset + size)
     {
-        pendingUpload = true;
+        m_contents.resize(offset + size);
+    }
+    write(data, offset, size);
+}
+
+void BufferNau::write(const void* data, std::size_t offset, std::size_t size)
+{
+    std::memcpy(m_contents.data() + offset, data, size);
+    ++m_version;
+
+    // While cocos records a frame for GPU1, GPU0 may not draw it at all: its buffer is updated when it does.
+    if (FrameRecorder::current() != nullptr || m_pendingUpload)
+    {
+        m_pendingUpload = true;
         return;
     }
     _buffer->updateData(offset, size, data, VBLOCK_WRITEONLY);
+}
+
+Sbuffer* BufferNau::getHandler()
+{
+    if (m_pendingUpload)
+    {
+        _buffer->updateData(0, m_contents.size(), m_contents.data(), VBLOCK_WRITEONLY);
+        m_pendingUpload = false;
+    }
+    return _buffer;
 }
 
 DAGOR_CC_BACKEND_END

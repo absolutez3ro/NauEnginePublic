@@ -23,9 +23,6 @@
  THE SOFTWARE.
  ****************************************************************************/
 #include "renderer/CCRenderer.h"
-#include "nau/3d/ui_draw_frame.h"
-
-namespace nau::cocos_backend { extern thread_local nau::ui::DrawFrame* captureFrame; }
 
 #include <algorithm>
 
@@ -298,8 +295,7 @@ void Renderer::processRenderCommand(RenderCommand* command)
             break;
         case RenderCommand::Type::CALLBACK_COMMAND:
             flush();
-            if (!nau::cocos_backend::captureFrame || !static_cast<CallbackCommand*>(command)->clearsBackBufferAttachments)
-                static_cast<CallbackCommand*>(command)->execute();
+           static_cast<CallbackCommand*>(command)->execute();
             break;
         case RenderCommand::Type::CAPTURE_SCREEN_COMMAND:
             flush();
@@ -393,35 +389,6 @@ void Renderer::realRender()
             }
             _queuedCallbackCommandsDelete.clear();
             _commitedRenderGroups = std::move(_cachedRenderGroups);
-        }
-    }
-
-    // Capture can be followed by local rendering. Leave side-effecting commands for that pass.
-    if (auto* capture = nau::cocos_backend::captureFrame)
-    {
-        for (auto& queue : _commitedRenderGroups)
-        {
-            for (int group = 0; group < RenderQueue::QUEUE_COUNT; ++group)
-            {
-                for (auto* command : queue.getSubQueue(static_cast<RenderQueue::QUEUE_GROUP>(group)))
-                {
-                    const auto type = command->getType();
-                    if (type == RenderCommand::Type::TRIANGLES_COMMAND || type == RenderCommand::Type::GROUP_COMMAND)
-                        continue;
-                    if (type == RenderCommand::Type::CALLBACK_COMMAND &&
-                        static_cast<CallbackCommand*>(command)->clearsBackBufferAttachments)
-                        continue;
-                    if (type == RenderCommand::Type::CUSTOM_COMMAND)
-                    {
-                        auto* custom = static_cast<CustomCommand*>(command);
-                        if (!custom->getBeforeCallback() && !custom->getAfterCallback())
-                            continue;
-                    }
-                    capture->rejection = "render command callback or unsupported command";
-                    capture->supported = false;
-                    return;
-                }
-            }
         }
     }
 
@@ -890,7 +857,6 @@ void Renderer::clear(ClearFlag flags, const Color4F& color, float depth, unsigne
 
     CallbackCommand* command = new CallbackCommand();
     command->init(globalOrder);
-    command->clearsBackBufferAttachments = _renderPassDescriptor.colorAttachmentsTexture[0] == nullptr;
     command->func = [=]() -> void {
         backend::RenderPassDescriptor descriptor;
 

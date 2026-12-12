@@ -237,8 +237,79 @@ namespace nau::render
             }
         };
 
-        // The layer GPU1 draws for this frame is the same as the last one when the layer size and the ImGui draw data
-        // (vertices, indices, clip rectangles, textures) are the same; without ImGui data, the test rectangle.
+        // Everything of a cocos frame that decides what GPU1 draws: the commands with their parameters and the bytes
+        // they use (vertices, indices, constants, texture contents sent with the frame).
+        void hashDrawFrame(UiFrameHash& hash, const nau::ui::DrawFrame& frame)
+        {
+            hash.add(frame.data.data(), frame.data.size());
+            for (const auto& command : frame.commands)
+            {
+                hash.add(command.type);
+                hash.add(command.index);
+            }
+            for (const auto& texture : frame.textures)
+            {
+                hash.add(texture.id);
+                hash.add(texture.format);
+                hash.add(texture.width);
+                hash.add(texture.height);
+                hash.add(texture.mipLevels);
+                hash.add(texture.renderTarget);
+            }
+            for (const auto& upload : frame.uploads)
+            {
+                hash.add(upload.texture);
+                hash.add(upload.level);
+                hash.add(upload.x);
+                hash.add(upload.y);
+                hash.add(upload.width);
+                hash.add(upload.height);
+            }
+            hash.add(frame.mipGenerations.data(), frame.mipGenerations.size() * sizeof(uint32_t));
+            for (const auto& target : frame.targets)
+            {
+                hash.add(target.color);
+                hash.add(target.depth);
+                hash.add(target.internalDepth);
+            }
+            for (const auto& clear : frame.clears)
+            {
+                hash.add(clear.mask);
+                hash.add(clear.color);
+                hash.add(clear.depth);
+                hash.add(clear.stencil);
+            }
+            for (const auto& draw : frame.draws)
+            {
+                hash.add(draw.program);
+                hash.add(draw.state); // shaders::RenderState: packed fields
+                for (uint32_t i = 0; i < draw.elementCount; ++i)
+                {
+                    hash.add(draw.elements[i].semantic); // static strings of the shader header compiler
+                    hash.add(draw.elements[i].semanticIndex);
+                    hash.add(draw.elements[i].vsdt);
+                    hash.add(draw.elements[i].offset);
+                }
+                hash.add(draw.stride);
+                hash.add(draw.primitive);
+                hash.add(draw.count);
+                hash.add(draw.first);
+                hash.add(draw.indexSize);
+                hash.add(draw.vertices);
+                hash.add(draw.indices);
+                hash.add(draw.uniforms);
+                for (const auto& binding : draw.textures)
+                {
+                    hash.add(binding.texture);
+                    hash.add(binding.sampler);
+                }
+                hash.add(draw.viewport);
+                hash.add(draw.scissor);
+            }
+        }
+
+        // The layer GPU1 draws for this frame is the same as the last one when the layer size, the cocos frame and the
+        // ImGui draw data (vertices, indices, clip rectangles, textures) are the same; without them, the test rectangle.
         uint64_t hashUiFrame(const ImDrawData* drawData, const nau::mgpu::ui_layer::FrameDesc& frame)
         {
             UiFrameHash hash;
@@ -247,24 +318,9 @@ namespace nau::render
             hash.add(frame.blur);
             hash.add(frame.cocos != nullptr);
             if (frame.cocos)
-                for (const auto& b : frame.cocos->batches)
-                {
-                    hash.add(b.vs.get());
-                    hash.add(b.ps.get());
-                    hash.add(b.texture ? b.texture->revision : uint64_t{0});
-                    hash.add(b.stride);
-                    hash.add(b.count);
-                    hash.add(b.offsets);
-                    hash.add(b.positionFloats);
-                    hash.add(b.blend);
-                    hash.add(b.premultiplied);
-                    hash.add(b.strip);
-                    hash.add(b.scissor);
-                    hash.add(b.viewport);
-                    hash.add(b.vertices.data(), b.vertices.size());
-                    hash.add(b.indices.data(), b.indices.size());
-                    hash.add(b.uniforms.data(), b.uniforms.size());
-                }
+            {
+                hashDrawFrame(hash, *frame.cocos);
+            }
             if (drawData == nullptr)
             {
                 hash.add(frame.fillColor);
@@ -383,6 +439,7 @@ namespace nau::render
             status.completed = stats.completed;
             status.skippedBusy = stats.skippedBusy;
             status.failed = stats.failed + state.copyFailures;
+            copyName(status.cocosRejection, state.reportedCocosRejection);
             ui_layer::publishStatus(status);
         };
         struct PublishOnReturn
@@ -408,10 +465,20 @@ namespace nau::render
         }
         ++state.frame;
 
+        const auto now = std::chrono::steady_clock::now();
+        if (state.wasReady && !state.renderer.isReady() && state.initAttempted)
+        {
+            // GPU1 was lost: once Nau's copies from its shared textures have executed, the bridge starts again.
+            if (now >= state.nextInitAttempt && releaseMgpuUiLayerSlots())
+            {
+                state.initAttempted = false;
+            }
+        }
         if (!state.initAttempted)
         {
             state.initAttempted = true;
-            state.lastReport = std::chrono::steady_clock::now();
+            state.nextInitAttempt = now + std::chrono::seconds(3);
+            state.lastReport = now;
 
             if (!state.releaseEventsCreated)
             {
@@ -424,6 +491,7 @@ namespace nau::render
 
             if (state.renderer.initialize(static_cast<ID3D12Device*>(d3d::get_device()), state.queueMode))
             {
+                state.wasReady = true;
                 NAU_LOG_INFO("mgpu UI layer: the UI layer is drawn by '{}', the scene by '{}' ({}, queues: {})",
                              state.renderer.secondaryAdapterName(), state.renderer.primaryAdapterName(),
                              state.synchronous ? "synchronous, NAU_UI_GPU1_SYNC=1" : "asynchronous",
@@ -458,14 +526,36 @@ namespace nau::render
         ImDrawData* imguiDrawData = imgui_get_copied_data();
 
         ui_layer::FrameDesc frame;
-        nau::ui::DrawFrame cocosFrame;
-        if (m_uiCompositeRenderer && nau::getServiceProvider().has<nau::ui::UiManager>() &&
-            nau::getServiceProvider().get<nau::ui::UiManager>().captureDrawFrame(cocosFrame) && !cocosFrame.batches.empty())
+
+        // The cocos frame of this update, recorded for GPU1 instead of being drawn by the nau_gui node (capture_nau.h).
+        // Every recorded frame goes to GPU1: drawn into the layer, or only its texture work (uploads, passes into cocos
+        // textures) when the layer is not drawn, so GPU1's copies of the cocos textures stay those of GPU0. A frame
+        // GPU1 cannot draw (rejection) is drawn by GPU0 itself.
+        nau::ui::DrawFrame& cocosFrame = state.cocosFrame;
+        bool cocosRecorded = false;
+        if (m_uiCompositeRenderer && nau::getServiceProvider().has<nau::ui::UiManager>())
+        {
+            cocosFrame.session = state.renderer.cocosSession();
+            cocosFrame.width = width;
+            cocosFrame.height = height;
+            cocosRecorded = nau::getServiceProvider().get<nau::ui::UiManager>().captureDrawFrame(cocosFrame);
+        }
+        const char* cocosRejection = cocosRecorded ? cocosFrame.rejection : nullptr;
+        if (cocosRecorded && cocosRejection == nullptr)
+        {
             frame.cocos = &cocosFrame;
-        if (cocosFrame.rejection) {
-            static bool reported = false;
-            if (!reported) NAU_LOG_WARNING("Cocos UI stays on GPU0: {}", cocosFrame.rejection);
-            reported = true;
+        }
+        else if (cocosRecorded)
+        {
+            state.renderer.submitCocosTextures(cocosFrame);
+        }
+        if (cocosRejection != state.reportedCocosRejection)
+        {
+            if (cocosRejection != nullptr)
+            {
+                NAU_LOG_WARNING("mgpu UI layer: GPU0 draws cocos, GPU1 cannot draw this frame: {}", cocosRejection);
+            }
+            state.reportedCocosRejection = cocosRejection;
         }
         frame.imguiDrawData = imguiDrawData;
         frame.width = width;
@@ -570,7 +660,17 @@ namespace nau::render
         }
         const auto submitFrame = [&]()
         {
-            if (submitThisFrame && state.renderer.submit(frame))
+            if (!submitThisFrame)
+            {
+                // The layer is kept; the texture work of the cocos frame still reaches GPU1.
+                if (frame.cocos)
+                {
+                    state.renderer.submitCocosTextures(*frame.cocos);
+                }
+                return;
+            }
+            // A frame GPU1 is too busy for goes to GPU1 for its texture work inside submit().
+            if (state.renderer.submit(frame))
             {
                 state.lastSubmittedHash = frameHash;
                 state.hasSubmittedHash = state.cacheUnchanged;
@@ -596,7 +696,11 @@ namespace nau::render
                          state.textureHasImGui == (imguiDrawData && imguiDrawData->CmdListsCount > 0);
         state.drawsCocos = state.hasLayer && state.textureHasCocos;
         if (state.drawsCocos)
-            nau::gpu_profiler::GpuProfiler::instance().setPlacement("ui_blur", state.textureBlurred ? nau::gpu_profiler::Placement::Gpu1 : nau::gpu_profiler::Placement::Off);
+        {
+            // "features" column of the GPU profiler: the blur of the cocos part of the UI comes from GPU1.
+            nau::gpu_profiler::GpuProfiler::instance().setPlacement(
+                "ui_blur", state.textureBlurred ? nau::gpu_profiler::Placement::Gpu1 : nau::gpu_profiler::Placement::Off);
+        }
         // While the layer holds the UI, the debug_gui node of GPU0 draws nothing. Until the first layer arrives (and
         // whenever a copy fails) Nau keeps drawing ImGui itself, so the UI never disappears.
         state.drawsImGui = state.hasLayer && state.textureHasImGui;
@@ -625,7 +729,6 @@ namespace nau::render
             state.hasSubmittedHash = false;
         }
 
-        const auto now = std::chrono::steady_clock::now();
         const float elapsed = std::chrono::duration<float>(now - state.lastReport).count();
         if (elapsed >= MGPU_REPORT_PERIOD_SECONDS)
         {

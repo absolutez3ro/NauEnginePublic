@@ -33,6 +33,7 @@
 #include "nau/scene/scene_manager.h"
 #include "nau/service/service_provider.h"
 #include "nau/ui/elements/canvas.h"
+#include "nau_backend/capture_nau.h"
 #include "nau_backend/command_buffer_nau.h"
 #include "nau_backend/device_nau.h"
 #include "ui_render_view.h"
@@ -458,17 +459,12 @@ namespace nau::ui
     {
         lock_(m_cocosRenderMutex);
         if (!m_isAlive)
-            return false;
-        struct Reset
         {
-            ~Reset()
-            {
-                cocos_backend::captureFrame = nullptr;
-            }
-        } reset;
-        cocos_backend::captureFrame = &frame;
+            return false;
+        }
+        cocos_backend::FrameRecorder recorder{frame};
         cocos2d::Director::getInstance()->renderScene(nullptr);
-        return frame.supported;
+        return true;
     }
 
     void UiManagerImpl::render(BaseTexture* backBuffer)

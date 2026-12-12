@@ -27,8 +27,8 @@
 #pragma once
 
 #include "base/CCEventListenerCustom.h"
+#include "capture_nau.h"
 #include "nau/3d/dag_drv3d.h"
-#include "nau/3d/ui_draw_frame.h"
 #include "renderer/backend/Texture.h"
 DAGOR_CC_BACKEND_BEGIN
 
@@ -40,9 +40,10 @@ struct TextureInfoNau
     void applySamplerDescriptor(const cocos2d::backend::SamplerDescriptor &desc);
 
     TEXFMT format = TEXFMT(-1);
-    uint32_t mipmapNum = 0;
+    uint32_t mipmapNum = 1;
 
     Texture* texture = nullptr;
+    d3d::SamplerInfo samplerInfo;
     d3d::SamplerHandle sampler = nullptr;
 };
 
@@ -58,9 +59,47 @@ public:
      */
     Texture2DNau(const cocos2d::backend::TextureDescriptor& descriptor);
     ~Texture2DNau();
-    std::shared_ptr<nau::ui::DrawTexture> shadow;
-    bool supportsReplaySampler = false;
-    void rememberPixels(size_t x, size_t y, size_t w, size_t h, const uint8_t* data);
+
+    // UI layer of GPU1 (capture_nau.h). mirror() is guarded by mirrorMutex().
+    TextureMirror& mirror()
+    {
+        return m_mirror;
+    }
+    nau::ui::DrawTextureDesc mirrorDesc() const;
+    const d3d::SamplerInfo& samplerInfo() const
+    {
+        return _textureInfo.samplerInfo;
+    }
+    bool isRenderTarget() const
+    {
+        return _textureUsage == cocos2d::backend::TextureUsage::RENDER_TARGET;
+    }
+    bool isDepth() const
+    {
+        return _textureInfo.format == TEXFMT_DEPTH24;
+    }
+    uint32_t mipLevels() const
+    {
+        return _textureInfo.mipmapNum;
+    }
+    uint32_t bytesPerPixel() const;
+    /// GPU0 draws a cocos pass into the texture. `recorded`: GPU1 draws the same pass.
+    void noteGpu0Pass(bool recorded);
+    /// GPU0's content of a level: the staging copy Nau keeps of a dynamic texture, a (blocking) readback of a render
+    /// target. `read(rows, rowPitch)`; false if the driver cannot give it.
+    template <typename F>
+    bool readLevel(uint32_t level, F&& read) const
+    {
+        void* rows = nullptr;
+        int pitch = 0;
+        if (!_textureInfo.texture || !_textureInfo.texture->lockimg(&rows, pitch, int(level), TEXLOCK_READ) || !rows)
+        {
+            return false;
+        }
+        read(static_cast<const uint8_t*>(rows), size_t(pitch));
+        _textureInfo.texture->unlockimg();
+        return true;
+    }
 
     /**
      * Update a two-dimensional texture image
@@ -143,8 +182,12 @@ public:
     void apply(int index) const;
 
 private:
+    void writePixels(uint8_t* data, std::size_t level, std::size_t x, std::size_t y, std::size_t width, std::size_t height);
+    void destroyTexture();
+
     TextureInfoNau _textureInfo;
     cocos2d::EventListener* _backToForegroundListener = nullptr;
+    TextureMirror m_mirror;
 };
 
 /**

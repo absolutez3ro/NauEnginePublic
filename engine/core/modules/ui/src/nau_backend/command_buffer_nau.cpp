@@ -35,6 +35,7 @@
 #include "base/CCEventType.h"
 #include "base/ccMacros.h"
 #include "buffer_nau.h"
+#include "capture_nau.h"
 #include "depth_stencil_state_nau.h"
 #include "program_nau.h"
 #include "render_pipeline_nau.h"
@@ -42,7 +43,6 @@
 #include "utils_nau.h"
 
 DAGOR_CC_BACKEND_BEGIN
-thread_local nau::ui::DrawFrame* captureFrame = nullptr;
 
 namespace
 {
@@ -57,28 +57,43 @@ namespace
         switch (texture->getTextureType())
         {
             case TextureType::TEXTURE_2D:
-                return dynamic_cast<Texture2DNau*>(texture)->getHandler();
+                return static_cast<Texture2DNau*>(texture)->getHandler();
             case TextureType::TEXTURE_CUBE:
-                return dynamic_cast<TextureCubeNau*>(texture)->getHandler();
+                return static_cast<TextureCubeNau*>(texture)->getHandler();
             default:
                 NAU_FAILURE();
                 return nullptr;
         }
     }
 
-    void applyTexture(TextureBackend* texture, int slot)
+    Texture2DNau* asTexture2D(TextureBackend* texture)
     {
-        switch (texture->getTextureType())
+        return texture && texture->getTextureType() == TextureType::TEXTURE_2D ? static_cast<Texture2DNau*>(texture) : nullptr;
+    }
+
+    inline float fromOpenGLtoDx12Depth(float depth)
+    {
+        // OpenGL depth: [-1; 1]
+        // DX depth: [0; 1]
+        return (depth + 1) / 2;
+    }
+
+    // Vertices (or indices) Nau draws for a primitive count of d3d::draw / d3d::drawind.
+    uint32_t vertexCount(PRIM primitive, int primitives)
+    {
+        switch (primitive)
         {
-            case TextureType::TEXTURE_2D:
-                dynamic_cast<Texture2DNau*>(texture)->apply(slot);
-                break;
-            case TextureType::TEXTURE_CUBE:
-                dynamic_cast<TextureCubeNau*>(texture)->apply(slot);
-                break;
+            case PRIM_POINTLIST:
+                return uint32_t(primitives);
+            case PRIM_LINELIST:
+                return uint32_t(primitives) * 2;
+            case PRIM_LINESTRIP:
+                return uint32_t(primitives) + 1;
+            case PRIM_TRISTRIP:
+                return uint32_t(primitives) + 2;
+            case PRIM_TRILIST:
             default:
-                NAU_FAILURE();
-                return;
+                return uint32_t(primitives) * 3;
         }
     }
 }  // namespace
@@ -96,59 +111,56 @@ CommandBufferNau::~CommandBufferNau()
 void CommandBufferNau::beginFrame(BaseTexture* backBuffer)
 {
     m_backBuffer = backBuffer;
+    m_colorTarget = nullptr;
+    m_depthTarget = DepthTarget::None;
+    m_depthAttachment = nullptr;
 }
 
 void CommandBufferNau::beginRenderPass(const RenderPassDescriptor& descirptor)
 {
-    if (captureFrame)
-    {
-        if (descirptor.colorAttachmentsTexture[0])
-            captureFrame->supported = false;
-        return;
-    }
     applyRenderPassDescriptor(descirptor);
 }
 
-inline float fromOpenGLtoDx12Depth(float depth)
+bool CommandBufferNau::drawsOnGpu0() const
 {
-    // OpenGL depth: [-1; 1]
-    // DX depth: [0; 1]
-    return (depth + 1)/2;
+    // While a frame is recorded for GPU1, GPU0 draws only the passes into cocos textures (capture_nau.h).
+    return !FrameRecorder::current() || m_colorTarget != nullptr;
 }
 
 void CommandBufferNau::applyRenderPassDescriptor(const RenderPassDescriptor& descirptor)
 {
-    bool useColorAttachmentExternal = descirptor.needColorAttachment && descirptor.colorAttachmentsTexture[0];
-    bool useDepthAttachmentExternal = descirptor.depthTestEnabled && descirptor.depthAttachmentTexture;
-    bool useStencilAttachmentExternal = descirptor.stencilTestEnabled && descirptor.stencilAttachmentTexture;
-    bool useGeneratedFBO = false;
+    // The targets the calls below leave set on GPU0: setting color target 0 drops the depth target, a descriptor with
+    // a color texture it does not need keeps the targets of the previous pass.
+    const bool useColorAttachmentExternal = descirptor.needColorAttachment && descirptor.colorAttachmentsTexture[0];
+    const bool useDepthAttachmentExternal = descirptor.depthTestEnabled && descirptor.depthAttachmentTexture;
+    const bool useStencilAttachmentExternal = descirptor.stencilTestEnabled && descirptor.stencilAttachmentTexture;
+    const bool useInternalDepth = (descirptor.depthTestEnabled || descirptor.stencilTestEnabled) && descirptor.depthAttachmentTexture == nullptr;
 
-    if (useColorAttachmentExternal)
+    const bool setsColor = useColorAttachmentExternal || descirptor.colorAttachmentsTexture[0] == nullptr;
+    if (setsColor)
     {
-        for (int i = 0; i < MAX_COLOR_ATTCHMENT; ++i)
-        {
-            d3d::set_render_target(i, getHandler(descirptor.colorAttachmentsTexture[i]), 0);
-        }
+        m_colorTarget = useColorAttachmentExternal ? asTexture2D(descirptor.colorAttachmentsTexture[0]) : nullptr;
+        m_depthTarget = DepthTarget::None;
+        m_depthAttachment = nullptr;
     }
-
-    if (descirptor.colorAttachmentsTexture[0] == nullptr)
+    if (useInternalDepth)
     {
-        d3d::set_render_target(m_backBuffer, 0);
+        m_depthTarget = DepthTarget::Internal;
+        m_depthAttachment = nullptr;
     }
-
-    if ((descirptor.depthTestEnabled || descirptor.stencilTestEnabled) && descirptor.depthAttachmentTexture == nullptr)
-    {
-        updateDepthTexture();
-        d3d::set_depth(_depthTarget, 0, DepthAccess::RW);
-    }
-
     if (useDepthAttachmentExternal || useStencilAttachmentExternal)
     {
-        d3d::set_depth(getHandler(descirptor.depthAttachmentTexture), 0, DepthAccess::RW);
+        m_depthAttachment = asTexture2D(descirptor.depthAttachmentTexture);
+        m_depthTarget = m_depthAttachment ? DepthTarget::Attachment : DepthTarget::None;
     }
 
-    // set clear, depth and stencil
+    // Color is cleared in cocos textures only: in the target of the frame the UI is drawn over what it holds (the
+    // scene, or the cleared UI layer).
     int clearMask = 0;
+    if (descirptor.needClearColor && m_colorTarget)
+    {
+        clearMask |= CLEAR_TARGET;
+    }
     if (descirptor.needClearDepth)
     {
         clearMask |= CLEAR_ZBUFFER;
@@ -157,10 +169,61 @@ void CommandBufferNau::applyRenderPassDescriptor(const RenderPassDescriptor& des
     {
         clearMask |= CLEAR_STENCIL;
     }
+    const auto clearColor = e3dcolor(nau::math::Color4(descirptor.clearColorValue.data()));
+    const float clearDepth = fromOpenGLtoDx12Depth(descirptor.clearDepthValue);
+
+    if (auto* recorder = FrameRecorder::current())
+    {
+        nau::ui::DrawTarget target;
+        target.color = m_colorTarget ? recorder->useTexture(*m_colorTarget) : 0;
+        target.depth = m_depthTarget == DepthTarget::Attachment ? recorder->useTexture(*m_depthAttachment) : 0;
+        target.internalDepth = m_depthTarget == DepthTarget::Internal;
+        recorder->setTarget(target);
+        if (clearMask)
+        {
+            nau::ui::DrawClear clear;
+            clear.mask = uint32_t(clearMask);
+            clear.color = clearColor.u;
+            clear.depth = clearDepth;
+            clear.stencil = descirptor.clearStencilValue;
+            recorder->clear(clear);
+        }
+    }
+
+    if (!drawsOnGpu0())
+    {
+        return;
+    }
+
+    if (useColorAttachmentExternal)
+    {
+        for (int i = 0; i < MAX_COLOR_ATTCHMENT; ++i)
+        {
+            d3d::set_render_target(i, getHandler(descirptor.colorAttachmentsTexture[i]), 0);
+        }
+    }
+    else if (descirptor.colorAttachmentsTexture[0] == nullptr)
+    {
+        d3d::set_render_target(m_backBuffer, 0);
+    }
+
+    if (useInternalDepth)
+    {
+        updateDepthTexture();
+        d3d::set_depth(_depthTarget, 0, DepthAccess::RW);
+    }
+    if (useDepthAttachmentExternal || useStencilAttachmentExternal)
+    {
+        d3d::set_depth(getHandler(descirptor.depthAttachmentTexture), 0, DepthAccess::RW);
+    }
 
     if (clearMask)
     {
-        d3d::clearview(clearMask, e3dcolor(nau::math::Color4(descirptor.clearColorValue.data())), fromOpenGLtoDx12Depth(descirptor.clearDepthValue), descirptor.clearStencilValue);
+        d3d::clearview(clearMask, clearColor, clearDepth, descirptor.clearStencilValue);
+        if ((clearMask & CLEAR_TARGET) && m_colorTarget)
+        {
+            m_colorTarget->noteGpu0Pass(FrameRecorder::current() != nullptr);
+        }
     }
 }
 
@@ -224,34 +287,166 @@ void CommandBufferNau::setProgramState(ProgramState* programState)
 
 void CommandBufferNau::drawArrays(PrimitiveType primitiveType, std::size_t start, std::size_t count)
 {
-    if (captureFrame)
-    {
-        recordBatch(primitiveType, start, count, false);
-        cleanResources();
-        return;
-    }
-    prepareDrawing();
-    d3d::draw(cocos_utils::toNauPrimitiveType(primitiveType), start, cocos_utils::toNauPrimitiveCountFromVertexCount(count, primitiveType));
-    cleanResources();
+    draw(primitiveType, start, count, false);
 }
 
 void CommandBufferNau::drawElements(PrimitiveType primitiveType, IndexFormat indexType, std::size_t count, std::size_t offset)
 {
     NAU_ASSERT(indexType != IndexFormat::U_INT, "int32 indexes are unsupported. It should be part of buffers description.");
+    draw(primitiveType, offset / sizeof(uint16_t), count, true);
+}
 
-    if (captureFrame)
+void CommandBufferNau::draw(PrimitiveType primitiveType, std::size_t first, std::size_t count, bool indexed)
+{
+    const int primitives = cocos_utils::toNauPrimitiveCountFromVertexCount(count, primitiveType);
+    if (primitives > 0 && _renderPipeline && _programState && _vertexBuffer && (!indexed || _indexBuffer))
     {
-        if (indexType != IndexFormat::U_SHORT)
-            captureFrame->supported = false;
-        else
-            recordBatch(primitiveType, offset, count, true);
-        cleanResources();
-        return;
+        // The pass the draw belongs to (the pipeline keeps the descriptor of its pass).
+        applyRenderPassDescriptor(_renderPipeline->m_renderPassDescriptor);
+        const shaders::RenderState state = describeState();
+
+        if (auto* recorder = FrameRecorder::current())
+        {
+            recordDraw(*recorder, state, primitiveType, first, primitives, indexed);
+        }
+        if (drawsOnGpu0())
+        {
+            drawOnGpu0(state, primitiveType, first, primitives, indexed);
+        }
     }
-    prepareDrawing();
-    d3d::setind(_indexBuffer->getHandler());
-    d3d::drawind(cocos_utils::toNauPrimitiveType(primitiveType), offset / sizeof(uint16_t), cocos_utils::toNauPrimitiveCountFromVertexCount(count, primitiveType), 0);
     cleanResources();
+}
+
+shaders::RenderState CommandBufferNau::describeState() const
+{
+    shaders::RenderState rendState;
+
+    // cocos culls in OpenGL terms: front faces wind as setWinding says, counter-clockwise by default. CULL_CW culls the
+    // back faces of that default (utils_nau.h toNauCullMode); clockwise front faces swap the culled side.
+    rendState.cull = cocos_utils::toNauCullMode(_cullMode);
+    if (_winding == Winding::CLOCK_WISE && rendState.cull != CULL_NONE)
+    {
+        rendState.cull = rendState.cull == CULL_CW ? CULL_CCW : CULL_CW;
+    }
+
+    // Set depth/stencil state.
+    if (_depthStencilStateGL)
+    {
+        _depthStencilStateGL->apply(rendState);
+        rendState.stencilRef = _stencilReferenceValueFront;
+    }
+    else
+    {
+        rendState.stencil.func = 0;
+        rendState.ztest = 0;
+    }
+
+    _renderPipeline->describe(rendState);
+    rendState.scissorEnabled = m_scissorEnabled;
+    return rendState;
+}
+
+std::array<int, 4> CommandBufferNau::scissorRect() const
+{
+    // cocos gives the rectangle in OpenGL window coordinates, rows counted from the bottom. Nau's viewport takes the
+    // cocos viewport as is (d3d::setview below), so OpenGL row r of the viewport is row 2 * y + h - r of the target.
+    const int x = int(m_scissor[0]);
+    const int width = int(m_scissor[2]);
+    const int height = int(m_scissor[3]);
+    const int top = 2 * _viewPort.y + int(_viewPort.h) - (int(m_scissor[1]) + height);
+    return {x, top, width, height};
+}
+
+void CommandBufferNau::drawOnGpu0(const shaders::RenderState& state, PrimitiveType primitiveType, std::size_t first,
+                                  int primitives, bool indexed)
+{
+    bindVertexBuffer();
+    bindIndexBuffer();
+
+    _renderPipeline->apply();
+
+    auto it = std::find_if(cachedRS.begin(), cachedRS.end(), [&state](const auto& item)
+    {
+        return item.first == state;
+    });
+    if (it == cachedRS.end())
+    {
+        auto renderState = d3d::create_render_state(state);
+        cachedRS.push_back({state, renderState});
+        d3d::set_render_state(renderState);
+    }
+    else
+    {
+        d3d::set_render_state(it->second);
+    }
+
+    d3d::setview(_viewPort.x, _viewPort.y, _viewPort.w, _viewPort.h, 0, 1);
+    if (m_scissorEnabled)
+    {
+        const auto rect = scissorRect();
+        d3d::setscissor(rect[0], rect[1], rect[2], rect[3]);
+    }
+
+    const PRIM primitive = cocos_utils::toNauPrimitiveType(primitiveType);
+    if (indexed)
+    {
+        d3d::drawind(primitive, int(first), primitives, 0);
+    }
+    else
+    {
+        d3d::draw(primitive, int(first), primitives);
+    }
+
+    if (m_colorTarget)
+    {
+        m_colorTarget->noteGpu0Pass(FrameRecorder::current() != nullptr);
+    }
+}
+
+void CommandBufferNau::recordDraw(FrameRecorder& recorder, const shaders::RenderState& state, PrimitiveType primitiveType,
+                                  std::size_t first, int primitives, bool indexed)
+{
+    // Textures first: bringing GPU1's copies up to date adds commands that have to precede the draw.
+    nau::ui::DrawTextureBinding textures[nau::ui::DrawMaxTextures];
+    for (const auto& [location, info] : _programState->getVertexTextureInfos())
+    {
+        if (info.slot.empty() || info.textures.empty())
+        {
+            continue;
+        }
+        const int slot = info.slot[0];
+        auto* texture = asTexture2D(info.textures[0]);
+        if (slot < 0 || slot >= int(nau::ui::DrawMaxTextures) || (info.textures[0] && !texture))
+        {
+            recorder.reject("a texture slot or a cube texture the UI layer does not bind");
+            continue;
+        }
+        if (texture)
+        {
+            textures[slot].texture = recorder.useTexture(*texture);
+            textures[slot].sampler = texture->samplerInfo();
+        }
+    }
+    const auto vertices = recorder.addBuffer(*_vertexBuffer);
+    const auto indices = indexed ? recorder.addBuffer(*_indexBuffer) : nau::ui::DrawData{};
+
+    auto& draw = recorder.addDraw();
+    draw.state = state;
+    _renderPipeline->record(recorder, draw);
+    const PRIM primitive = cocos_utils::toNauPrimitiveType(primitiveType);
+    draw.primitive = uint32_t(primitive);
+    draw.count = vertexCount(primitive, primitives);
+    draw.first = uint32_t(first);
+    draw.indexSize = indexed ? 2 : 0;
+    draw.vertices = vertices;
+    draw.indices = indices;
+    std::copy(std::begin(textures), std::end(textures), std::begin(draw.textures));
+    draw.viewport[0] = _viewPort.x;
+    draw.viewport[1] = _viewPort.y;
+    draw.viewport[2] = int(_viewPort.w);
+    draw.viewport[3] = int(_viewPort.h);
+    const auto scissor = scissorRect();
+    std::copy(scissor.begin(), scissor.end(), std::begin(draw.scissor));
 }
 
 void CommandBufferNau::endRenderPass()
@@ -270,170 +465,6 @@ void CommandBufferNau::setDepthStencilState(DepthStencilState* depthStencilState
     {
         _depthStencilStateGL = static_cast<DepthStencilStateNau*>(depthStencilState);
     }
-}
-
-void CommandBufferNau::recordBatch(PrimitiveType type, size_t start, size_t count, bool indexed)
-{
-    using namespace cocos2d::backend;
-    if (!count || !captureFrame->supported)
-        return;
-    auto& ok = captureFrame->supported;
-    if (!_programState || !_renderPipeline || !_vertexBuffer ||
-        (type != PrimitiveType::TRIANGLE && type != PrimitiveType::TRIANGLE_STRIP))
-    {
-        captureFrame->rejection = "draw state or topology"; ok = false;
-        return;
-    }
-    // Clear-only depth/stencil passes do not affect a color-only layer. A draw testing
-    // either attachment must stay on the original renderer.
-    const auto& pass = _renderPipeline->m_renderPassDescriptor;
-    if (pass.depthTestEnabled || pass.stencilTestEnabled || _cullMode != CullMode::NONE)
-    {
-        captureFrame->rejection = "depth stencil or cull"; ok = false;
-        return;
-    }
-    auto& b = captureFrame->batches.emplace_back();
-    auto* program = static_cast<ProgramNau*>(_programState->getProgram());
-    b.vs = program->captureVs;
-    b.ps = program->capturePs;
-    const auto& blend = _renderPipeline->blend();
-    b.blend = blend.blendEnabled;
-    b.premultiplied = blend.sourceRGBBlendFactor == BlendFactor::ONE;
-    if (blend.writeMask != ColorWriteMask::ALL || (b.blend && ((!b.premultiplied && blend.sourceRGBBlendFactor != BlendFactor::SRC_ALPHA) ||
-                                                               blend.destinationRGBBlendFactor != BlendFactor::ONE_MINUS_SRC_ALPHA ||
-                                                               blend.rgbBlendOperation != BlendOperation::ADD)))
-    {
-        captureFrame->rejection = "blend"; ok = false;
-        return;
-    }
-    b.strip = type == PrimitiveType::TRIANGLE_STRIP;
-    b.viewport = {_viewPort.x, _viewPort.y, int(_viewPort.w), int(_viewPort.h)};
-    b.scissor = captureClipped ? captureClip : std::array<int, 4>{_viewPort.x, _viewPort.y, _viewPort.x + int(_viewPort.w), _viewPort.y + int(_viewPort.h)};
-    const auto layout = _programState->getVertexLayout();
-    b.stride = unsigned(layout->getStride());
-    for (const auto& entry : layout->getAttributes())
-    {
-        const auto& a = entry.second;
-        if (a.name == "a_position" && (a.format == VertexFormat::FLOAT2 || a.format == VertexFormat::FLOAT3 || a.format == VertexFormat::FLOAT4))
-        {
-            b.offsets[0] = int(a.offset);
-            b.positionFloats = a.format == VertexFormat::FLOAT2 ? 2 : a.format == VertexFormat::FLOAT3 ? 3
-                                                                                                       : 4;
-        }
-        else if (a.name == "a_color" && a.format == VertexFormat::UBYTE4 && a.needToBeNormallized)
-            b.offsets[1] = int(a.offset);
-        else if (a.name == "a_texCoord" && a.format == VertexFormat::FLOAT2)
-            b.offsets[2] = int(a.offset);
-        else
-        {
-            captureFrame->rejection = "vertex input"; ok = false;
-            return;
-        }
-    }
-    char* uniforms = nullptr;
-    size_t size = 0;
-    _programState->getVertexUniformBuffer(&uniforms, size);
-    if (size)
-        b.uniforms.assign(uniforms, uniforms + size);
-    for (const auto& item : _programState->getVertexTextureInfos())
-    {
-        const auto& info = item.second;
-        if (info.textures.size() != 1 || info.slot.size() != 1 || info.slot[0] != 0)
-        {
-            captureFrame->rejection = "texture binding"; ok = false;
-            return;
-        }
-        auto* tex = dynamic_cast<Texture2DNau*>(info.textures[0]);
-        if (!tex || !tex->shadow || !tex->supportsReplaySampler)
-        {
-            captureFrame->rejection = "texture format or sampler"; ok = false;
-            return;
-        }
-        b.texture = tex->shadow;
-    }
-    const auto& vertices = _vertexBuffer->shadow;
-    if (!b.stride || b.offsets[0] < 0)
-    {
-        captureFrame->rejection = "vertex stride"; ok = false;
-        return;
-    }
-    b.count = unsigned(count);
-    size_t first = start, last = start + count;
-    if (indexed)
-    {
-        if (!_indexBuffer || start + count * 2 > _indexBuffer->shadow.size())
-        {
-            captureFrame->rejection = "index data"; ok = false;
-            return;
-        }
-        auto* src = _indexBuffer->shadow.data() + start;
-        b.indices.assign(src, src + count * 2);
-        first = UINT16_MAX;
-        last = 0;
-        for (size_t i = 0; i < count; ++i)
-        {
-            uint16_t index;
-            memcpy(&index, src + i * 2, 2);
-            first = std::min(first, size_t(index));
-            last = std::max(last, size_t(index) + 1);
-        }
-        for (size_t i = 0; i < count; ++i)
-        {
-            uint16_t index;
-            memcpy(&index, src + i * 2, 2);
-            index -= uint16_t(first);
-            memcpy(b.indices.data() + i * 2, &index, 2);
-        }
-    }
-    if (last > vertices.size() / b.stride)
-    {
-        captureFrame->rejection = "vertex data"; ok = false;
-        return;
-    }
-    b.vertices.assign(vertices.begin() + first * b.stride, vertices.begin() + last * b.stride);
-}
-
-void CommandBufferNau::prepareDrawing()
-{
-    bindVertexBuffer();
-    bindIndexBuffer();
-
-    shaders::RenderState rendState;
-    rendState.cull = cocos_utils::toNauCullMode(_cullMode);
-
-    // Set depth/stencil state.
-    if (_depthStencilStateGL)
-    {
-        _depthStencilStateGL->apply(rendState);
-        rendState.stencilRef = _stencilReferenceValueFront;
-    }
-    else
-    {
-        rendState.stencil.func = 0;
-        rendState.ztest = 0;
-    }
-
-    _renderPipeline->apply(rendState);
-
-    applyRenderPassDescriptor(_renderPipeline->m_renderPassDescriptor);
-
-    auto it = std::find_if(cachedRS.begin(), cachedRS.end(), [&rendState](const auto& item)
-    {
-        return item.first == rendState;
-    });
-
-    if (it == cachedRS.end())
-    {
-        auto renderState = d3d::create_render_state(rendState);
-        cachedRS.push_back({rendState, renderState});
-        d3d::set_render_state(renderState);
-    }
-    else
-    {
-        d3d::set_render_state(it->second);
-    }
-
-    d3d::setview(_viewPort.x, _viewPort.y, _viewPort.w, _viewPort.h, 0, 1);
 }
 
 void CommandBufferNau::bindVertexBuffer() const
@@ -473,18 +504,12 @@ void CommandBufferNau::setLineWidth(float lineWidth)
 
 void CommandBufferNau::setScissorRect(bool isEnabled, float x, float y, float width, float height)
 {
-    captureClipped = isEnabled;
-    captureClip = {int(x), int(y), int(x + width), int(y + height)};
-    if (captureFrame)
-        return;
-    if (isEnabled)
-    {
-        d3d::setscissor(x, y, width, height);
-    }
-    else
-    {
-        d3d::setscissor(_viewPort.x, _viewPort.y, _viewPort.w, _viewPort.h);
-    }
+    // Applied with the render state of each draw (scissorEnabled) and d3d::setscissor after its viewport.
+    m_scissorEnabled = isEnabled;
+    m_scissor[0] = x;
+    m_scissor[1] = y;
+    m_scissor[2] = width;
+    m_scissor[3] = height;
 }
 
 void CommandBufferNau::captureScreen(std::function<void(const unsigned char*, int, int)> callback)

@@ -52,7 +52,6 @@ public:
     void execute();
     /**Callback function.*/
     std::function<void()> func;
-    bool clearsBackBufferAttachments = false;
 };
 
 /**

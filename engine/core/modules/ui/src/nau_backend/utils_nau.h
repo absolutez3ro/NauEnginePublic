@@ -451,29 +451,9 @@ namespace cocos_utils
 
     static inline uint32_t toNauWriteMask(cocos2d::backend::ColorWriteMask writeMask)
     {
-        uint32_t ret = 0;
-        switch (writeMask)
-        {
-            case cocos2d::backend::ColorWriteMask::NONE:
-                ret = 0x00000000;
-                break;
-            case cocos2d::backend::ColorWriteMask::RED:
-                ret = 0xFF000000;
-                break;
-            case cocos2d::backend::ColorWriteMask::GREEN:
-                ret = 0x00FF0000;
-                break;
-            case cocos2d::backend::ColorWriteMask::BLUE:
-                ret = 0x0000FF00;
-                break;
-            case cocos2d::backend::ColorWriteMask::ALPHA:
-                ret = 0x000000FF;
-                break;
-            case cocos2d::backend::ColorWriteMask::ALL:
-                ret = 0xFFFFFFFF;
-                break;
-        }
-        return ret;
+        // cocos: one bit per channel (RED = 1 ... ALPHA = 8, any combination). Nau: the same four bits for each of the
+        // eight render targets (WRITEMASK_RED0 = 1 ... WRITEMASK_ALPHA0 = 8, then RED1 = 16 ...).
+        return (uint32_t(writeMask) & 0xFu) * 0x11111111u;
     }
 };  // namespace cocos_utils
 

@@ -14,8 +14,6 @@
 #endif
 #include <windows.h>
 
-// Nau's copy of the D3D12 headers first: <d3d12.h> of the Windows SDK, included by the profiler header below, is
-// then skipped by its include guard.
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -37,6 +35,7 @@
 
 #include "imgui.h"
 #include "imgui_impl_dx12.h"
+#include "mgpu_cocos_renderer.h"
 #include "nau/3d/ui_draw_frame.h"
 #include "nau/directx/d3dx12.h"
 #include "nau/gpu_profiler/d3d12_timestamp_source.h"
@@ -308,198 +307,6 @@ namespace nau::mgpu::ui_layer
         return g_status;
     }
 
-    namespace
-    {
-        class CocosReplay
-        {
-            using Batch = nau::ui::DrawBatch;
-            using Shader = std::shared_ptr<const nau::ui::DrawBytes>;
-            using Texture = std::shared_ptr<const nau::ui::DrawTexture>;
-            using Key = std::tuple<Shader, Shader, std::array<int, 3>, unsigned, bool, bool>;
-            ComPtr<ID3D12RootSignature> root;
-            std::map<Key, ComPtr<ID3D12PipelineState>> pipelines;
-            std::map<Texture, ComPtr<ID3D12Resource>> textures;
-            ComPtr<ID3D12DescriptorHeap> heap;
-            ComPtr<ID3D12Resource> arena;
-            std::vector<ComPtr<ID3D12Resource>> staging;
-            UINT64 arenaCapacity{};
-            UINT heapCapacity{};
-
-            static ComPtr<ID3D12Resource> upload(ID3D12Device* device, UINT64 bytes)
-            {
-                auto props = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
-                auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes);
-                ComPtr<ID3D12Resource> resource;
-                check(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
-                                                      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&resource)),
-                      "Cocos upload buffer");
-                return resource;
-            }
-
-            void signature(ID3D12Device* device)
-            {
-                if (root)
-                    return;
-                CD3DX12_DESCRIPTOR_RANGE range;
-                range.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0);
-                CD3DX12_ROOT_PARAMETER params[2];
-                params[0].InitAsConstantBufferView(1);
-                params[1].InitAsDescriptorTable(1, &range);
-                CD3DX12_STATIC_SAMPLER_DESC sampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-                                                    D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
-                CD3DX12_ROOT_SIGNATURE_DESC desc(2, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
-                ComPtr<ID3DBlob> blob;
-                check(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr), "Cocos root signature");
-                check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)), "Cocos root signature");
-            }
-
-            ID3D12PipelineState* pipeline(ID3D12Device* device, const Batch& b)
-            {
-                auto& pso = pipelines[{b.vs, b.ps, b.offsets, b.positionFloats, b.blend, b.premultiplied}];
-                if (pso)
-                    return pso.Get();
-                D3D12_INPUT_ELEMENT_DESC attributes[3]{};
-                UINT count = 0;
-                const char* names[] = {"POSITION", "COLOR", "TEXCOORD"};
-                const DXGI_FORMAT formats[] = {b.positionFloats == 2 ? DXGI_FORMAT_R32G32_FLOAT : b.positionFloats == 3 ? DXGI_FORMAT_R32G32B32_FLOAT
-                                                                                                                        : DXGI_FORMAT_R32G32B32A32_FLOAT,
-                                               DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R32G32_FLOAT};
-                for (int i = 0; i < 3; ++i)
-                    if (b.offsets[i] >= 0)
-                        attributes[count++] = {names[i], 0, formats[i], 0, UINT(b.offsets[i]), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
-                D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
-                desc.pRootSignature = root.Get();
-                desc.VS = {b.vs->data(), b.vs->size()};
-                desc.PS = {b.ps->data(), b.ps->size()};
-                desc.InputLayout = {attributes, count};
-                desc.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
-                desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-                desc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
-                auto& blend = desc.BlendState.RenderTarget[0];
-                blend.BlendEnable = b.blend;
-                blend.SrcBlend = b.premultiplied ? D3D12_BLEND_ONE : D3D12_BLEND_SRC_ALPHA;
-                blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
-                blend.SrcBlendAlpha = D3D12_BLEND_ONE;
-                desc.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
-                desc.DepthStencilState.DepthEnable = FALSE;
-                desc.DepthStencilState.StencilEnable = FALSE;
-                desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-                desc.SampleMask = UINT_MAX;
-                desc.SampleDesc.Count = 1;
-                desc.NumRenderTargets = 1;
-                desc.RTVFormats[0] = kLayerFormat;
-                check(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso)), "Cocos pipeline");
-                return pso.Get();
-            }
-
-            ID3D12Resource* texture(ID3D12Device* device, ID3D12GraphicsCommandList* list, const Texture& pixels)
-            {
-                if (!pixels)
-                    return nullptr;
-                auto& tex = textures[pixels];
-                if (tex)
-                    return tex.Get();
-                tex = createTexture(device, pixels->width, pixels->height, D3D12_RESOURCE_FLAG_NONE, L"Cocos UI texture");
-                auto desc = tex->GetDesc();
-                D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
-                UINT64 bytes{};
-                device->GetCopyableFootprints(&desc, 0, 1, 0, &layout, nullptr, nullptr, &bytes);
-                auto buffer = upload(device, bytes);
-                uint8_t* mapped = nullptr;
-                check(buffer->Map(0, nullptr, reinterpret_cast<void**>(&mapped)), "Cocos texture Map");
-                for (unsigned y = 0; y < pixels->height; ++y)
-                    memcpy(mapped + size_t(y) * layout.Footprint.RowPitch, pixels->rgba.data() + size_t(y) * pixels->width * 4, pixels->width * 4);
-                buffer->Unmap(0, nullptr);
-                CD3DX12_TEXTURE_COPY_LOCATION src(buffer.Get(), layout), dst(tex.Get(), 0);
-                transition(list, tex.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-                list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-                transition(list, tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                staging.push_back(std::move(buffer));
-                return tex.Get();
-            }
-
-        public:
-            void draw(ID3D12Device* device, ID3D12GraphicsCommandList* list, const nau::ui::DrawFrame& frame)
-            {
-                // Submit only starts a new graphics list after the preceding GPU1 draw fence completes.
-                staging.clear();
-                for (auto it = textures.begin(); it != textures.end();)
-                    if (it->first.use_count() == 1)
-                        it = textures.erase(it);
-                    else
-                        ++it;
-                if (frame.batches.empty())
-                    return;
-                signature(device);
-                const UINT count = UINT(frame.batches.size());
-                if (count > heapCapacity)
-                {
-                    D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, count, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-                    heap.Reset();
-                    check(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap)), "Cocos SRV heap");
-                    heapCapacity = count;
-                }
-                auto aligned = [](UINT64 n)
-                {
-                    return (n + 255) & ~UINT64(255);
-                };
-                UINT64 required = 0;
-                for (const auto& b : frame.batches)
-                    required += aligned(b.vertices.size()) + aligned(b.indices.size()) + aligned(std::max<size_t>(1, b.uniforms.size()));
-                if (required > arenaCapacity)
-                {
-                    arena = upload(device, required);
-                    arenaCapacity = required;
-                }
-                uint8_t* mapped = nullptr;
-                check(arena->Map(0, nullptr, reinterpret_cast<void**>(&mapped)), "Cocos geometry Map");
-                UINT64 offset = 0;
-                auto write = [&](const auto& data)
-                {
-                    auto address = arena->GetGPUVirtualAddress() + offset;
-                    if (!data.empty())
-                        memcpy(mapped + offset, data.data(), data.size());
-                    offset += aligned(std::max<size_t>(1, data.size()));
-                    return address;
-                };
-                ID3D12DescriptorHeap* heaps[] = {heap.Get()};
-                list->SetDescriptorHeaps(1, heaps);
-                list->SetGraphicsRootSignature(root.Get());
-                const UINT step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                for (UINT i = 0; i < count; ++i)
-                {
-                    const auto& b = frame.batches[i];
-                    list->SetPipelineState(pipeline(device, b));
-                    auto tex = texture(device, list, b.texture);
-                    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-                    srv.Format = kLayerFormat;
-                    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                    srv.Texture2D.MipLevels = 1;
-                    device->CreateShaderResourceView(tex, &srv, CD3DX12_CPU_DESCRIPTOR_HANDLE(heap->GetCPUDescriptorHandleForHeapStart(), i, step));
-                    list->SetGraphicsRootDescriptorTable(1, CD3DX12_GPU_DESCRIPTOR_HANDLE(heap->GetGPUDescriptorHandleForHeapStart(), i, step));
-                    list->SetGraphicsRootConstantBufferView(0, write(b.uniforms));
-                    D3D12_VERTEX_BUFFER_VIEW vb{write(b.vertices), UINT(b.vertices.size()), b.stride};
-                    list->IASetVertexBuffers(0, 1, &vb);
-                    CD3DX12_VIEWPORT vp{float(b.viewport[0]), float(b.viewport[1]), float(b.viewport[2]), float(b.viewport[3])};
-                    list->RSSetViewports(1, &vp);
-                    D3D12_RECT rect{b.scissor[0], b.scissor[1], b.scissor[2], b.scissor[3]};
-                    list->RSSetScissorRects(1, &rect);
-                    list->IASetPrimitiveTopology(b.strip ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                    if (b.indices.empty())
-                        list->DrawInstanced(b.count, 1, 0, 0);
-                    else
-                    {
-                        D3D12_INDEX_BUFFER_VIEW ib{write(b.indices), UINT(b.indices.size()), DXGI_FORMAT_R16_UINT};
-                        list->IASetIndexBuffer(&ib);
-                        list->DrawIndexedInstanced(b.count, 1, 0, 0, 0);
-                    }
-                }
-                arena->Unmap(0, nullptr);
-            }
-        };
-    }  // namespace
-
     struct LayerRenderer::Impl
     {
         using Clock = std::chrono::steady_clock;
@@ -535,7 +342,7 @@ namespace nau::mgpu::ui_layer
             float latencyMs = 0;
         };
 
-        CocosReplay cocos;
+        CocosRenderer cocos; // cocos2d-x frames, with GPU1's copies of their textures
         bool ready = false;
         std::string error;
         std::string primaryName;
@@ -562,7 +369,7 @@ namespace nau::mgpu::ui_layer
         ComPtr<ID3D12Resource> blurredLayer;
         ComPtr<ID3D12RootSignature> blurSignature;
         ComPtr<ID3D12PipelineState> blurPipeline;
-        gpu_profiler::D3D12TimestampSource blurTimestamps;
+        gpu_profiler::D3D12TimestampSource timestamps; // GPU timers of the graphics queue of GPU1
 
         std::array<Slot, kSlotCount> slots;
         uint64_t nextSequence = 0;
@@ -653,6 +460,7 @@ namespace nau::mgpu::ui_layer
 
         bool Initialize(ID3D12Device* nauDevice, const QueueMode mode)
         {
+            Release(); // what a lost device left behind
             try
             {
                 SelectDevices(nauDevice);
@@ -677,7 +485,8 @@ namespace nau::mgpu::ui_layer
                 srvSize = secondaryDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
                 gpu_profiler::GpuProfiler::instance().setGpuName(gpu_profiler::SecondaryGpu, secondaryName.c_str());
-                blurTimestamps.init(secondaryDevice.Get(), graphics1.queue.Get(), gpu_profiler::SecondaryGpu, "gfx1.ui");
+                timestamps.init(secondaryDevice.Get(), graphics1.queue.Get(), gpu_profiler::SecondaryGpu, "gfx1.ui");
+                cocos.initialize(secondaryDevice.Get());
 
                 stats = {};
                 ready = true;
@@ -768,7 +577,7 @@ namespace nau::mgpu::ui_layer
         // The layer is a render target here; leaves it a shader resource and the blurred layer a render target.
         void DrawBlur(ID3D12GraphicsCommandList* list)
         {
-            NAU_GPU_TIMER_SRC(blurTimestamps.id(), "ui_blur_gpu1");
+            NAU_GPU_TIMER_SRC(timestamps.id(), "ui_blur_gpu1");
             const CD3DX12_RESOURCE_BARRIER barriers[] = {
                 CD3DX12_RESOURCE_BARRIER::Transition(layer.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                                                      D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
@@ -919,6 +728,58 @@ namespace nau::mgpu::ui_layer
             return nullptr;
         }
 
+        bool DeviceLost() const
+        {
+            return secondaryDevice && FAILED(secondaryDevice->GetDeviceRemovedReason());
+        }
+
+        // A recording failed: nothing of it is submitted. GPU1 drops its cocos textures (the backend sends them again
+        // with the next frame) and goes on; a lost device is given up, the caller initializes the bridge again.
+        void RecoverFromFailure(ID3D12GraphicsCommandList* openList)
+        {
+            timestamps.setCommandList(nullptr);
+            if (openList != nullptr)
+            {
+                openList->Close();
+            }
+            cocos.reset();
+            ++stats.failed;
+            if (DeviceLost())
+            {
+                ready = false;
+            }
+        }
+
+        // GPU1 does not draw the layer of this frame: it still applies what keeps its copies of the cocos textures in
+        // step with GPU0 (uploads, passes into textures), so the next layer starts from the same textures.
+        bool SubmitCocosTextures(const nau::ui::DrawFrame& frame)
+        {
+            if (!ready)
+            {
+                return false;
+            }
+            try
+            {
+                cocos.collect(graphics1.fence->GetCompletedValue());
+                ID3D12GraphicsCommandList* list = cocos.recordTextures(frame);
+                if (list != nullptr)
+                {
+                    cocos.submitted(graphics1.ExecuteCommandList(list));
+                }
+                return true;
+            }
+            catch (const std::exception& e)
+            {
+                error = std::string("exception while updating cocos textures: ") + e.what();
+            }
+            catch (...)
+            {
+                error = "unknown exception while updating cocos textures (see the D3D12 debug output)";
+            }
+            RecoverFromFailure(nullptr);
+            return false;
+        }
+
         bool Submit(const FrameDesc& frame)
         {
             if (!ready || frame.width == 0 || frame.height == 0)
@@ -936,9 +797,15 @@ namespace nau::mgpu::ui_layer
             if (slot == nullptr)
             {
                 ++stats.skippedBusy;
+                if (frame.cocos)
+                {
+                    SubmitCocosTextures(*frame.cocos);
+                }
                 return false;
             }
 
+            ID3D12GraphicsCommandList* list = nullptr;
+            bool executed = false;
             try
             {
                 EnsureLayer(frame.width, frame.height);
@@ -948,7 +815,8 @@ namespace nau::mgpu::ui_layer
                     EnsureBlurResources();
                 }
 
-                ID3D12GraphicsCommandList* list = slot->draw.Begin(secondaryDevice.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+                list = slot->draw.Begin(secondaryDevice.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+                timestamps.setCommandList(list);
                 ID3D12DescriptorHeap* heaps[] = {srvHeap.Get()};
                 list->SetDescriptorHeaps(1, heaps);
 
@@ -958,12 +826,26 @@ namespace nau::mgpu::ui_layer
                 const FLOAT transparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 list->ClearRenderTargetView(layerRtv, transparent, 0, nullptr);
 
+                // The order of GPU0: cocos (the nau_gui node), then ImGui (debug_gui) over it.
+                bool cocosDrawn = false;
+                if (frame.cocos)
+                {
+                    NAU_GPU_TIMER_SRC(timestamps.id(), "cocos_gpu1");
+                    const CocosRenderer::Layer target = {layer.Get(), layerRtv.ptr, frame.width, frame.height};
+                    cocosDrawn = cocos.record(list, *frame.cocos, target);
+                    list->SetDescriptorHeaps(1, heaps);
+                    list->OMSetRenderTargets(1, &layerRtv, FALSE, nullptr);
+                }
+
                 auto* drawData = static_cast<ImDrawData*>(const_cast<void*>(frame.imguiDrawData));
                 const bool hasImGui = drawData != nullptr && drawData->CmdListsCount > 0;
                 if (hasImGui)
                 {
                     if (!EnsureImGui())
+                    {
                         throw std::runtime_error("GPU1 ImGui initialization failed");
+                    }
+                    NAU_GPU_TIMER_SRC(timestamps.id(), "imgui_gpu1");
                     DrawImGui(list, drawData);
                 }
                 else if (!frame.cocos && frame.fillRect[2] && frame.fillRect[3])
@@ -981,18 +863,10 @@ namespace nau::mgpu::ui_layer
                     }
                 }
 
-                if (frame.cocos)
-                {
-                    cocos.draw(secondaryDevice.Get(), list, *frame.cocos);
-                    list->SetDescriptorHeaps(1, heaps);
-                }
                 ID3D12Resource* output = layer.Get();
                 if (frame.blur)
                 {
-                    blurTimestamps.setCommandList(list);
                     DrawBlur(list);
-                    blurTimestamps.resolve();
-                    blurTimestamps.setCommandList(nullptr);
                     output = blurredLayer.Get();
                 }
 
@@ -1010,18 +884,19 @@ namespace nau::mgpu::ui_layer
                     CD3DX12_RESOURCE_BARRIER::Transition(layer.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                                                          D3D12_RESOURCE_STATE_COMMON)};
                 list->ResourceBarrier(frame.blur ? 3 : 2, toCommon);
+                timestamps.resolve();
+                timestamps.setCommandList(nullptr);
                 check(list->Close(), "ID3D12GraphicsCommandList::Close");
 
                 slot->fenceValue = graphics1.ExecuteCommandList(list);
-                if (frame.blur)
-                {
-                    blurTimestamps.submitted();
-                }
+                executed = true;
+                timestamps.submitted();
+                cocos.submitted(slot->fenceValue);
                 slot->state = SlotState::Rendering;
                 slot->sequence = ++nextSequence;
                 slot->userToken = frame.userToken;
                 slot->blurred = frame.blur;
-                slot->cocosDrawn = frame.cocos && !frame.cocos->batches.empty();
+                slot->cocosDrawn = cocosDrawn;
                 slot->imguiDrawn = hasImGui;
                 slot->submitted = Clock::now();
                 ++stats.submitted;
@@ -1049,11 +924,14 @@ namespace nau::mgpu::ui_layer
                 error = "unknown exception during submit (see the D3D12 debug output)";
             }
 
-            blurTimestamps.setCommandList(nullptr);
-            // A failed recording may contain pending uploads or an unclosed command list.
-            // Never show a stale layer or submit that list again. GPU0 resumes local rendering.
-            ready = false;
-            ++stats.failed;
+            if (executed)
+            {
+                // The work is on GPU1, only waiting for it failed: the device does not answer.
+                ++stats.failed;
+                ready = false;
+                return false;
+            }
+            RecoverFromFailure(list);
             return false;
         }
 
@@ -1091,6 +969,7 @@ namespace nau::mgpu::ui_layer
 
         void CollectFinished()
         {
+            cocos.collect(graphics1.fence->GetCompletedValue());
             bool transferring = false;
             for (Slot& slot : slots)
             {
@@ -1209,7 +1088,8 @@ namespace nau::mgpu::ui_layer
             {
                 slot = Slot();
             }
-            blurTimestamps.shutdown();
+            cocos.release();
+            timestamps.shutdown();
             queueMode = QueueMode::Shared;
             savedTexIds.clear();
             layer.Reset();
@@ -1217,7 +1097,6 @@ namespace nau::mgpu::ui_layer
             blurPipeline.Reset();
             blurSignature.Reset();
             rtvHeap.Reset();
-            cocos = {};
             srvHeap.Reset();
             layerWidth = 0;
             layerHeight = 0;
@@ -1260,6 +1139,16 @@ namespace nau::mgpu::ui_layer
     bool LayerRenderer::submit(const FrameDesc& frame)
     {
         return m_impl->Submit(frame);
+    }
+
+    bool LayerRenderer::submitCocosTextures(const nau::ui::DrawFrame& frame)
+    {
+        return m_impl->SubmitCocosTextures(frame);
+    }
+
+    uint64_t LayerRenderer::cocosSession() const
+    {
+        return m_impl->ready ? m_impl->cocos.session() : 0;
     }
 
     bool LayerRenderer::takeReady(ReadyLayer& out)

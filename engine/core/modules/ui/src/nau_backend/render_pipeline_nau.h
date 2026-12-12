@@ -30,11 +30,13 @@
 
 #include "nau/3d/dag_drv3d.h"
 #include "nau/3d/dag_renderStates.h"
+#include "nau/3d/ui_draw_frame.h"
 #include "renderer/backend/RenderPipeline.h"
 #include "renderer/backend/RenderPipelineDescriptor.h"
 
 DAGOR_CC_BACKEND_BEGIN
 
+class FrameRecorder;
 class ProgramNau;
 
 /**
@@ -53,19 +55,25 @@ public:
 
     virtual void update(const cocos2d::PipelineDescriptor& pipelineDescirptor, const cocos2d::backend::RenderPassDescriptor& renderpassDescriptor) override;
 
-    void apply(shaders::RenderState& renderState);
+    /// Color write and blend of the draw, as both GPUs draw it.
+    void describe(shaders::RenderState& renderState) const;
+    /// Binds constants, textures and the program of the draw on GPU0.
+    void apply();
+    /// The same for the UI layer of GPU1: program, vertex declaration, constants and textures of the draw.
+    void record(FrameRecorder& recorder, nau::ui::DrawCall& draw) const;
 
     cocos2d::backend::RenderPassDescriptor m_renderPassDescriptor;
-
-    const auto& blend() const
+    cocos2d::backend::ProgramState* programState() const
     {
-        return m_pipelineDescriptor.blendDescriptor;
+        return m_pipelineDescriptor.programState;
     }
+
     ~RenderPipelineNau() override;
 
 private:
     cocos2d::PipelineDescriptor m_pipelineDescriptor;
     Sbuffer* consBuffer = nullptr;
+    std::size_t consBufferSize = 0;
 };
 
 DAGOR_CC_BACKEND_END

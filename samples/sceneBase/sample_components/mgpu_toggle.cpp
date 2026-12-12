@@ -230,6 +230,10 @@ namespace nau::sample
             else
                 bulletText("cocos: GPU0, %s%s", separatePass ? "separate pass" : "straight into the frame",
                            blur && separatePass ? ", blurred on GPU0" : "");
+            if (gpu1Selected && layer.cocosRejection[0] != '\0')
+            {
+                ImGui::TextColored(warning, "GPU1 cannot draw cocos of this frame: %s", layer.cocosRejection);
+            }
         }
 
         if (layer.drawsImGui && panel.item("GPU1 layer statistics", "gpu1 latency transfer layers skipped failed"))

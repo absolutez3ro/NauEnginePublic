@@ -126,7 +126,19 @@ are read once the source's fence has passed.
 
 | Pass | GPU / queue | What |
 |---|---|---|
+| `cocos_gpu1` | `1` / `gfx1.ui` | cocos drawn by GPU 1 into the layer, with the passes into cocos textures of that frame (`mgpu_cocos_renderer.cpp`) |
+| `imgui_gpu1` | `1` / `gfx1.ui` | ImGui drawn by GPU 1 into the layer, over cocos (the order of GPU 0) |
 | `ui_blur_gpu1` | `1` / `gfx1.ui` | the blur of the UI layer on GPU 1, before the copy to GPU 0 (`mgpu_ui_layer.cpp`) |
+
+Cocos on GPU 1: while GPU 1 draws the layer, the Nau backend of cocos records each frame (`capture_nau.h`) instead of
+drawing it into the frame on GPU 0: the render state, samplers, vertex layout and targets as GPU 0 would get them, plus
+the vertex, index and constant bytes. GPU 1 translates them the way drv3d_DX12 does, so both GPUs draw the same
+pixels (one difference: drv3d_DX12 writes all color channels, NAU-1797; GPU 1 applies the write mask). Passes into cocos
+textures (RenderTexture) are drawn on both GPUs, so GPU 0's textures stay valid. GPU 1 keeps copies of the cocos
+textures: a texture is sent whole the first time, then only the regions cocos writes. Every recorded frame reaches
+GPU 1, also when GPU 1 is busy or the layer is kept (NAU_UI_GPU1_CACHE), so the copies never miss a change; a frame
+GPU 1 cannot draw is drawn by GPU 0 and the reason is shown in the settings window. A failed frame on GPU 1 drops its
+copies and the next frame sends them again; a lost GPU 1 is initialized again after a few seconds.
 
 The source only adds timestamps to the module's command lists and signals its own fence after the module's signal; it
 adds no CPU wait and does not change the order of the module's fences.

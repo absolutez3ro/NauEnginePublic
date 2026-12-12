@@ -173,11 +173,17 @@ public:
         return arr;
     };
 
-private:
-public:
-    std::shared_ptr<const nau::ui::DrawBytes> captureVs, capturePs;
+    /// The program as the UI layer of GPU1 creates it: the same DXIL Nau creates the program of GPU0 from.
+    const nau::ui::DrawProgram& drawProgram() const
+    {
+        return m_drawProgram;
+    }
+
+    uint64_t recordedFrame = 0; // FrameRecorder: the program is listed in the frame being recorded
 
 private:
+    nau::ui::DrawProgram m_drawProgram;
+
     void computeUniformInfos();
     void computeLocations();
 

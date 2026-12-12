@@ -26,6 +26,8 @@
 
 #include "program_nau.h"
 
+#include <atomic>
+
 #include "base/CCDirector.h"
 #include "base/CCEventDispatcher.h"
 #include "base/CCEventType.h"
@@ -61,14 +63,16 @@ ProgramNau::ProgramNau(const std::string& vertexShader, const std::string& fragm
 
     NAU_ASSERT(m_vertexShader);
     NAU_ASSERT(m_pixelShader);
-    auto copyBytecode = [](const auto& asset)
+    const auto copyBytecode = [](const auto& asset)
     {
         const auto& code = asset->getShader()->bytecode;
         const auto* bytes = reinterpret_cast<const uint8_t*>(code.data());
-        return std::make_shared<nau::ui::DrawBytes>(bytes, bytes + code.size());
+        return std::make_shared<const nau::ui::DrawBytes>(bytes, bytes + code.size());
     };
-    captureVs = copyBytecode(m_vertexShader);
-    capturePs = copyBytecode(m_pixelShader);
+    static std::atomic<uint32_t> nextId{1};
+    m_drawProgram.id = nextId.fetch_add(1, std::memory_order_relaxed);
+    m_drawProgram.vs = copyBytecode(m_vertexShader);
+    m_drawProgram.ps = copyBytecode(m_pixelShader);
 
     computeUniformInfos();
     computeLocations();

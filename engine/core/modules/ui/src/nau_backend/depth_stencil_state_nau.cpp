@@ -40,17 +40,22 @@ void DepthStencilStateNau::apply(shaders::RenderState& renderState) const
 {
     renderState.ztest = _depthStencilInfo.depthTestEnabled;
     renderState.zwrite = _depthStencilInfo.depthWriteEnabled;
-    renderState.zFunc  = cocos_utils::toNauCompareFunction(_depthStencilInfo.depthCompareFunction);
+    renderState.zFunc = cocos_utils::toNauCompareFunction(_depthStencilInfo.depthCompareFunction);
 
-    //TODO: add to Nau renderer back face stencil
-    renderState.stencil.func = cocos_utils::toNauStencilOperation(_depthStencilInfo.frontFaceStencil.depthStencilPassOperation);
-    renderState.stencil.zFail = cocos_utils::toNauStencilOperation(_depthStencilInfo.frontFaceStencil.depthFailureOperation);
-    renderState.stencil.fail = cocos_utils::toNauStencilOperation(_depthStencilInfo.frontFaceStencil.stencilFailureOperation);
-    renderState.stencil.pass = cocos_utils::toNauStencilOperation(_depthStencilInfo.frontFaceStencil.depthStencilPassOperation);
-    renderState.stencil.func = cocos_utils::toNauCompareFunction(_depthStencilInfo.frontFaceStencil.stencilCompareFunction);
-    renderState.stencil.readMask = _depthStencilInfo.frontFaceStencil.readMask;
-    renderState.stencil.writeMask = _depthStencilInfo.frontFaceStencil.writeMask;
-
+    // Nau enables the stencil test when stencil.func is set and uses one state for both faces (drv3d_DX12 BackFace =
+    // FrontFace). cocos sets the same state for both faces (ClippingNode, StencilStateManager).
+    if (!_depthStencilInfo.stencilTestEnabled)
+    {
+        renderState.stencil.func = 0;
+        return;
+    }
+    const auto& face = _depthStencilInfo.frontFaceStencil;
+    renderState.stencil.func = cocos_utils::toNauCompareFunction(face.stencilCompareFunction);
+    renderState.stencil.fail = cocos_utils::toNauStencilOperation(face.stencilFailureOperation);
+    renderState.stencil.zFail = cocos_utils::toNauStencilOperation(face.depthFailureOperation);
+    renderState.stencil.pass = cocos_utils::toNauStencilOperation(face.depthStencilPassOperation);
+    renderState.stencil.readMask = face.readMask;
+    renderState.stencil.writeMask = face.writeMask;
 }
 
 DAGOR_CC_BACKEND_END

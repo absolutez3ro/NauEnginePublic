@@ -31,7 +31,12 @@
 #include "depth_stencil_state_nau.h"
 #include "program_nau.h"
 #include "texture_nau.h"
+#include "capture_nau.h"
+#include "nau/dxil/compiled_shader_header.h"
 #include "utils_nau.h"
+
+#include <algorithm>
+#include <vector>
 
 DAGOR_CC_BACKEND_BEGIN
 
@@ -41,22 +46,89 @@ void RenderPipelineNau::update(const cocos2d::PipelineDescriptor& pipelineDescir
     m_renderPassDescriptor = renderpassDescriptor;
 }
 
-void RenderPipelineNau::apply(shaders::RenderState& renderState)
+namespace
 {
-    renderState.colorWr = cocos_utils::toNauWriteMask(m_pipelineDescriptor.blendDescriptor.writeMask);
+    // The vertex elements of a cocos layout in the order of their offsets. The vertex declaration of Nau has no
+    // offsets: it packs the elements one after another and skips whole dwords (VSD_SKIP).
+    template <typename F>
+    void forEachVertexElement(const cocos2d::backend::VertexLayout& layout, F&& element)
+    {
+        using Attribute = cocos2d::backend::VertexLayout::Attribute;
+        const auto& attributes = layout.getAttributes();
+        std::vector<const Attribute*> ordered;
+        ordered.reserve(attributes.size());
+        for (const auto& [name, attribute] : attributes)
+        {
+            ordered.push_back(&attribute);
+        }
+        std::sort(ordered.begin(), ordered.end(), [](const Attribute* a, const Attribute* b)
+        {
+            return a->offset < b->offset;
+        });
+        for (const auto* attribute : ordered)
+        {
+            VSDR reg = VSDR(-1);
+            if (attribute->name == "a_position")
+            {
+                reg = VSDR_POS;
+            }
+            else if (attribute->name == "a_color")
+            {
+                reg = VSDR_DIFF;
+            }
+            else if (attribute->name == "a_texCoord")
+            {
+                reg = VSDR_TEXC0;
+            }
+            NAU_ASSERT(reg != VSDR(-1), "Unknown vertex attribute {}", attribute->name.c_str());
+            element(reg, cocos_utils::toNauAttributeFormat(attribute->format, attribute->needToBeNormallized),
+                    uint32_t(attribute->offset));
+        }
+    }
 
-    if (m_pipelineDescriptor.blendDescriptor.blendEnabled)
+    // Bytes of a vertex element (drv3d_DX12 InputLayout::fromVdecl).
+    uint32_t vertexElementSize(uint32_t vsdt)
+    {
+        switch (vsdt)
+        {
+            case VSDT_FLOAT1:
+            case VSDT_INT1:
+            case VSDT_UINT1:
+            case VSDT_E3DCOLOR:
+            case VSDT_UBYTE4:
+                return 4;
+            case VSDT_FLOAT2:
+            case VSDT_INT2:
+            case VSDT_UINT2:
+                return 8;
+            case VSDT_FLOAT3:
+            case VSDT_INT3:
+            case VSDT_UINT3:
+                return 12;
+            case VSDT_FLOAT4:
+            case VSDT_INT4:
+            case VSDT_UINT4:
+                return 16;
+            default:
+                NAU_FAILURE("Unexpected vertex element type {:#x}", vsdt);
+                return 0;
+        }
+    }
+}  // namespace
+
+void RenderPipelineNau::describe(shaders::RenderState& renderState) const
+{
+    const auto& blend = m_pipelineDescriptor.blendDescriptor;
+    renderState.colorWr = cocos_utils::toNauWriteMask(blend.writeMask);
+
+    if (blend.blendEnabled)
     {
         for (auto& blendParam : renderState.blendParams)
         {
             blendParam.ablend = 1;
-            blendParam.blendOp = cocos_utils::toNauBlendOperation(m_pipelineDescriptor.blendDescriptor.rgbBlendOperation);
-            blendParam.sepablendOp = cocos_utils::toNauBlendOperation(m_pipelineDescriptor.blendDescriptor.alphaBlendOperation);
-
-            blendParam.ablendFactors.src = cocos_utils::toNauBlendFactor(m_pipelineDescriptor.blendDescriptor.sourceRGBBlendFactor);
-            blendParam.ablendFactors.dst = cocos_utils::toNauBlendFactor(m_pipelineDescriptor.blendDescriptor.destinationRGBBlendFactor);
-            blendParam.sepablendFactors.src = cocos_utils::toNauBlendFactor(m_pipelineDescriptor.blendDescriptor.sourceAlphaBlendFactor);
-            blendParam.sepablendFactors.dst = cocos_utils::toNauBlendFactor(m_pipelineDescriptor.blendDescriptor.destinationAlphaBlendFactor);
+            blendParam.blendOp = cocos_utils::toNauBlendOperation(blend.rgbBlendOperation);
+            blendParam.ablendFactors.src = cocos_utils::toNauBlendFactor(blend.sourceRGBBlendFactor);
+            blendParam.ablendFactors.dst = cocos_utils::toNauBlendFactor(blend.destinationRGBBlendFactor);
 
             // UI layer (graphics/src/render_window/render_graph.cpp, ui_layer): the alpha channel of the target has to
             // hold the coverage of the UI, a = src.a + dst.a * (1 - src.a), so the layer can be composited over the
@@ -78,59 +150,85 @@ void RenderPipelineNau::apply(shaders::RenderState& renderState)
             blendParam.sepablendOp = BLENDOP_ADD;
         }
     }
+}
 
+void RenderPipelineNau::apply()
+{
     ProgramNau* program = dynamic_cast<ProgramNau*>(m_pipelineDescriptor.programState->getProgram());
     NAU_ASSERT(program != nullptr);
-    auto inputLayout = m_pipelineDescriptor.programState->getVertexLayout();
 
-    inputLayout->getStride();
-
-    eastl::vector<VSDTYPE> ilDefVec;
-
-    char* buffer;
-    std::size_t size;
+    char* buffer = nullptr;
+    std::size_t size = 0;
     m_pipelineDescriptor.programState->getVertexUniformBuffer(&buffer, size);
 
-    if (!consBuffer)
+    // One buffer for all programs: it grows to the largest uniform block.
+    if (!consBuffer || consBufferSize < size)
     {
-        consBuffer = d3d::create_cb(size, SBCF_DYNAMIC);
+        if (consBuffer)
+        {
+            consBuffer->destroy();
+        }
+        consBufferSize = size;
+        consBuffer = d3d::create_cb(int(size), SBCF_DYNAMIC);
     }
-    consBuffer->updateData(0, size, buffer, VBLOCK_WRITEONLY);
+    if (size)
+    {
+        consBuffer->updateData(0, size, buffer, VBLOCK_WRITEONLY);
+    }
 
     d3d::set_const_buffer(STAGE_PS, 1, consBuffer);
     d3d::set_const_buffer(STAGE_VS, 1, consBuffer);
 
-    for (auto& [i, texture] : m_pipelineDescriptor.programState->getVertexTextureInfos())
+    for (auto& [location, texture] : m_pipelineDescriptor.programState->getVertexTextureInfos())
     {
-        ((Texture2DNau*)texture.textures[0])->apply(texture.slot[0]);
+        static_cast<Texture2DNau*>(texture.textures[0])->apply(texture.slot[0]);
     }
 
-    auto& layoutAttributes = inputLayout->getAttributes();
-
-    ilDefVec.resize(layoutAttributes.size() + 1);
-    ilDefVec[layoutAttributes.size()] = VSD_END;
-
-    for (auto& [name, attribute] : layoutAttributes)
+    eastl::vector<VSDTYPE> ilDefVec;
+    uint32_t packed = 0;
+    forEachVertexElement(*m_pipelineDescriptor.programState->getVertexLayout(), [&](VSDR reg, VSDT type, uint32_t offset)
     {
-        VSDR semanticIndex = VSDR(-1);
-        if (attribute.name == "a_position")
+        NAU_ASSERT(offset >= packed && (offset - packed) % 4 == 0, "Vertex attributes overlap or are not dword aligned");
+        for (uint32_t gap = (offset - packed) / 4; gap > 0;)
         {
-            semanticIndex = VSDR_POS;
+            const uint32_t skip = std::min(gap, 15u);
+            ilDefVec.push_back(VSD_SKIP(skip));
+            gap -= skip;
         }
-        if (attribute.name == "a_color")
-        {
-            semanticIndex = VSDR_DIFF;
-        }
-        if (attribute.name == "a_texCoord")
-        {
-            semanticIndex = VSDR_TEXC0;
-        }
-        NAU_ASSERT(semanticIndex != VSDR(-1));
-
-        ilDefVec[attribute.index] = VSD_REG(semanticIndex, cocos_utils::toNauAttributeFormat(attribute.format, attribute.needToBeNormallized));
-    }
+        ilDefVec.push_back(VSD_REG(reg, type));
+        packed = offset + vertexElementSize(uint32_t(type));
+    });
+    ilDefVec.push_back(VSD_END);
 
     d3d::set_program(program->getHandler(d3d::create_vdecl(ilDefVec.data())));
+}
+
+void RenderPipelineNau::record(FrameRecorder& recorder, nau::ui::DrawCall& draw) const
+{
+    auto* programState = m_pipelineDescriptor.programState;
+    auto* program = dynamic_cast<ProgramNau*>(programState->getProgram());
+    NAU_ASSERT(program != nullptr);
+    draw.program = recorder.addProgram(*program);
+
+    const auto& layout = *programState->getVertexLayout();
+    draw.stride = uint32_t(layout.getStride());
+    draw.elementCount = 0;
+    forEachVertexElement(layout, [&](VSDR reg, VSDT type, uint32_t offset)
+    {
+        NAU_ASSERT(draw.elementCount < nau::ui::DrawMaxVertexElements);
+        auto& element = draw.elements[draw.elementCount++];
+        const auto* semantic = dxil::getSemanticInfoFromIndex(uint32_t(reg));
+        NAU_ASSERT(semantic != nullptr);
+        element.semantic = semantic->name;
+        element.semanticIndex = semantic->index;
+        element.vsdt = uint32_t(type);
+        element.offset = offset;
+    });
+
+    char* buffer = nullptr;
+    std::size_t size = 0;
+    programState->getVertexUniformBuffer(&buffer, size);
+    draw.uniforms = size ? recorder.addData(buffer, size, true) : nau::ui::DrawData{};
 }
 
 RenderPipelineNau::~RenderPipelineNau()
