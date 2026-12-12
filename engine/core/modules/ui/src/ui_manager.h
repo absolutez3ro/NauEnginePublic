@@ -53,6 +53,7 @@ namespace nau::ui
         virtual void update() override;
         virtual void update(float dt) override;
         virtual void render(BaseTexture* backBuffer) override;
+        bool captureDrawFrame(DrawFrame& frame) override;
         virtual bool shouldShutDown() const override;
         virtual void setScreenSize(float width, float height) override;
         virtual void setReferenceResolution(float width, float height) override;

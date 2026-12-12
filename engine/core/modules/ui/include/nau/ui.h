@@ -5,6 +5,7 @@
 #pragma once
 
 #include "nau/3d/dag_tex3d.h"
+#include "nau/3d/ui_draw_frame.h"
 #include "nau/rtti/rtti_object.h"
 #include "nau/scene/scene.h"
 
@@ -35,6 +36,10 @@ namespace nau::ui
         virtual void update() = 0;
         virtual void update(float dt) = 0;
         virtual void render(BaseTexture* backBuffer) = 0;
+        virtual bool captureDrawFrame(DrawFrame& frame)
+        {
+            return false;
+        }
         virtual void setAnimationInterval(float interval) = 0;
         virtual bool shouldShutDown() const = 0;
         virtual void setScreenSize(float width, float height) = 0;

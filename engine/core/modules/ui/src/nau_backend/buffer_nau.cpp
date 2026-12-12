@@ -32,6 +32,7 @@
 #include "base/CCEventDispatcher.h"
 #include "base/CCEventType.h"
 #include "base/ccMacros.h"
+#include "command_buffer_nau.h"
 
 DAGOR_CC_BACKEND_BEGIN
 
@@ -98,6 +99,13 @@ void BufferNau::updateData(void* data, std::size_t size)
 {
     NAU_ASSERT(size && size <= _size);
 
+    shadow.resize(size);
+    memcpy(shadow.data(), data, size);
+    if (captureFrame || pendingUpload)
+    {
+        pendingUpload = true;
+        return;
+    }
     _buffer->updateData(0, size, data, VBLOCK_WRITEONLY);
 }
 
@@ -105,6 +113,14 @@ void BufferNau::updateSubData(void* data, std::size_t offset, std::size_t size)
 {
     NAU_ASSERT(size && size <= _size);
 
+    if (shadow.size() < offset + size)
+        shadow.resize(offset + size);
+    memcpy(shadow.data() + offset, data, size);
+    if (captureFrame || pendingUpload)
+    {
+        pendingUpload = true;
+        return;
+    }
     _buffer->updateData(offset, size, data, VBLOCK_WRITEONLY);
 }
 

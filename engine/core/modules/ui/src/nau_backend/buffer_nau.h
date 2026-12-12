@@ -29,10 +29,9 @@
 #include <vector>
 
 #include "base/CCEventListenerCustom.h"
-
-#include "renderer/backend/Buffer.h"
 #include "nau/3d/dag_drv3d.h"
-
+#include "nau/3d/ui_draw_frame.h"
+#include "renderer/backend/Buffer.h"
 DAGOR_CC_BACKEND_BEGIN
 
 /**
@@ -77,8 +76,15 @@ public:
      * Get buffer object.
      * @return Buffer object.
      */
-    inline Sbuffer* getHandler() const
+    nau::ui::DrawBytes shadow;
+    bool pendingUpload = false;
+    inline Sbuffer* getHandler()
     {
+        if (pendingUpload)
+        {
+            _buffer->updateData(0, shadow.size(), shadow.data(), VBLOCK_WRITEONLY);
+            pendingUpload = false;
+        }
         return _buffer;
     }
 

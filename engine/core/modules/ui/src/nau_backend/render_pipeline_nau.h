@@ -57,6 +57,10 @@ public:
 
     cocos2d::backend::RenderPassDescriptor m_renderPassDescriptor;
 
+    const auto& blend() const
+    {
+        return m_pipelineDescriptor.blendDescriptor;
+    }
     ~RenderPipelineNau() override;
 
 private:

@@ -92,10 +92,10 @@ namespace nau::sample
         const bool blur = imgui_is_ui_blur_enabled();
         const char* gpu1Name = layer.secondaryAdapter[0] != '\0' ? layer.secondaryAdapter : "second GPU";
 
-        // 1. Which GPU draws ImGui (this window and the other ImGui windows). cocos always stays on GPU0.
+        // 1. Which GPU draws ImGui (this window and the other ImGui windows).
         if (panel.item("ImGui is drawn by", "gpu0 gpu1 second gpu mgpu imgui M U switch"))
         {
-            ImGui::TextColored(heading, "ImGui (this window): which GPU draws it   [M+U]");
+            ImGui::TextColored(heading, "UI rendering device   [M+U]");
             int choice = gpu1Selected ? 1 : 0;
             bool changed = ImGui::RadioButton("GPU0", &choice, 0);
             ImGui::SameLine();
@@ -151,7 +151,8 @@ namespace nau::sample
             }
             ImGui::TextDisabled(separatePass ? "Separate pass: the UI is drawn into a texture, ui_composite blends it over the scene"
                                              : "Straight into the frame: the UI is drawn over the scene, no texture");
-            ImGui::Text("Applies to: %s", layer.drawsImGui ? "cocos only (ImGui is drawn by GPU1)" : "cocos and ImGui");
+            ImGui::Text("Applies to: %s", layer.drawsCocos && layer.drawsImGui ? "local fallback only" : layer.drawsImGui ? "cocos only (ImGui is drawn by GPU1)"
+                                                                                                                          : "cocos and ImGui");
             if (separatePass && !imgui_is_ui_layer_available())
             {
                 ImGui::TextColored(warning, "ui_composite material not loaded: the UI goes straight into the frame");
@@ -168,7 +169,11 @@ namespace nau::sample
             {
                 imgui_set_ui_blur_enabled(enabled);
             }
-            if (layer.drawsImGui && separatePass)
+            if (layer.drawsCocos && layer.drawsImGui)
+            {
+                ImGui::TextDisabled("GPU1 applies F6 to the combined UI layer");
+            }
+            else if (layer.drawsImGui && separatePass)
             {
                 ImGui::TextDisabled(blur ? "Blurred by GPU1 and GPU0: each GPU blurs the part of the UI it draws"
                                          : "Would be done by GPU1 and GPU0, each for the part of the UI it draws");
@@ -220,8 +225,11 @@ namespace nau::sample
             {
                 bulletText("ImGui: GPU0, %s%s", separatePass ? "separate pass" : "straight into the frame", imguiBlur);
             }
-            bulletText("cocos: GPU0, %s%s", separatePass ? "separate pass" : "straight into the frame",
-                       blur && separatePass ? ", blurred on GPU0" : "");
+            if (layer.drawsCocos)
+                bulletText("cocos: GPU1 (%s)%s", gpu1Name, layer.blurred ? ", blurred on GPU1" : "");
+            else
+                bulletText("cocos: GPU0, %s%s", separatePass ? "separate pass" : "straight into the frame",
+                           blur && separatePass ? ", blurred on GPU0" : "");
         }
 
         if (layer.drawsImGui && panel.item("GPU1 layer statistics", "gpu1 latency transfer layers skipped failed"))
@@ -261,7 +269,7 @@ namespace nau::sample
         if (panel.item("Keys", "F6 F7 M U blur ui layer shortcuts hotkeys fps"))
         {
             ImGui::Separator();
-            ImGui::TextDisabled("M+U - ImGui on GPU0/GPU1, F7 - separate pass, F6 - blur, M - transfer test");
+            ImGui::TextDisabled("M+U - UI on GPU0/GPU1, F7 - separate pass, F6 - blur, M - transfer test");
             ImGui::TextDisabled("Keys work while the game window is active. Update loop FPS: %.0f", ImGui::GetIO().Framerate);
         }
     }

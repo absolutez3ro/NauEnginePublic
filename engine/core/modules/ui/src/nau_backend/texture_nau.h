@@ -27,9 +27,9 @@
 #pragma once
 
 #include "base/CCEventListenerCustom.h"
-#include "renderer/backend/Texture.h"
 #include "nau/3d/dag_drv3d.h"
-
+#include "nau/3d/ui_draw_frame.h"
+#include "renderer/backend/Texture.h"
 DAGOR_CC_BACKEND_BEGIN
 
 /**
@@ -58,7 +58,10 @@ public:
      */
     Texture2DNau(const cocos2d::backend::TextureDescriptor& descriptor);
     ~Texture2DNau();
-    
+    std::shared_ptr<nau::ui::DrawTexture> shadow;
+    bool supportsReplaySampler = false;
+    void rememberPixels(size_t x, size_t y, size_t w, size_t h, const uint8_t* data);
+
     /**
      * Update a two-dimensional texture image
      * @param data Specifies a pointer to the image data in memory.

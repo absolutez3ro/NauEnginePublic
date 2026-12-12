@@ -1,7 +1,6 @@
 // Copyright 2024 N-GINN LLC. All rights reserved.
 // Use of this source code is governed by a BSD-3 Clause license that can be found in the LICENSE file.
 
-
 #include "ui_manager.h"
 
 #include <EASTL/queue.h>
@@ -17,6 +16,7 @@
 #include <cocos/math/CCGeometry.h>
 #include <cocos/platform/CCRenderView.h>
 #include <timeapi.h>
+
 #include <utility>
 
 #include "2d/CCScene.h"
@@ -29,12 +29,13 @@
 #include "nau/math/math.h"
 #include "nau/memory/general_allocator.h"
 #include "nau/memory/mem_allocator.h"
-#include "nau/service/service_provider.h"
-#include "nau/ui/elements/canvas.h"
-#include "nau_backend/device_nau.h"
-#include "ui_render_view.h"
 #include "nau/scene/scene_factory.h"
 #include "nau/scene/scene_manager.h"
+#include "nau/service/service_provider.h"
+#include "nau/ui/elements/canvas.h"
+#include "nau_backend/command_buffer_nau.h"
+#include "nau_backend/device_nau.h"
+#include "ui_render_view.h"
 
 namespace
 {
@@ -451,6 +452,23 @@ namespace nau::ui
         {
             touch->release();
         }
+    }
+
+    bool UiManagerImpl::captureDrawFrame(DrawFrame& frame)
+    {
+        lock_(m_cocosRenderMutex);
+        if (!m_isAlive)
+            return false;
+        struct Reset
+        {
+            ~Reset()
+            {
+                cocos_backend::captureFrame = nullptr;
+            }
+        } reset;
+        cocos_backend::captureFrame = &frame;
+        cocos2d::Director::getInstance()->renderScene(nullptr);
+        return frame.supported;
     }
 
     void UiManagerImpl::render(BaseTexture* backBuffer)

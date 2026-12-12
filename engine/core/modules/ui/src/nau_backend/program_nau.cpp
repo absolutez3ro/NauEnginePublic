@@ -61,6 +61,14 @@ ProgramNau::ProgramNau(const std::string& vertexShader, const std::string& fragm
 
     NAU_ASSERT(m_vertexShader);
     NAU_ASSERT(m_pixelShader);
+    auto copyBytecode = [](const auto& asset)
+    {
+        const auto& code = asset->getShader()->bytecode;
+        const auto* bytes = reinterpret_cast<const uint8_t*>(code.data());
+        return std::make_shared<nau::ui::DrawBytes>(bytes, bytes + code.size());
+    };
+    captureVs = copyBytecode(m_vertexShader);
+    capturePs = copyBytecode(m_pixelShader);
 
     computeUniformInfos();
     computeLocations();

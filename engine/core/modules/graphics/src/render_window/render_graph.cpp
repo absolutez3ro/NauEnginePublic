@@ -310,6 +310,10 @@ namespace nau::render
 
             return [uiLayer, this]()
             {
+#if defined(NAU_ENABLE_MGPU)
+                if (m_mgpuUiLayer.drawsCocos)
+                    return;
+#endif
                 if (nau::getServiceProvider().has<nau::ui::UiManager>())
                 {
                     // cocos draws into the texture it gets here (CommandBufferNau::beginFrame) and never clears its color.
@@ -582,7 +586,11 @@ namespace nau::render
                         m_uiCompositeRenderer->render(m_uiBlurEnabled ? "Blur" : "Regular");
                     }
                 }
-                if (m_uiLayerActive)
+                if (m_uiLayerActive
+#if defined(NAU_ENABLE_MGPU)
+                    && !m_mgpuUiLayer.drawsCocos
+#endif
+                )
                 {
                     d3d::settex(0, const_cast<BaseTexture*>(uiLayer.get()));
                     m_uiCompositeRenderer->render(m_uiBlurEnabled ? "Blur" : "Regular");

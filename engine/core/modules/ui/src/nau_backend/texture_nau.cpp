@@ -26,6 +26,8 @@
 
 #include "texture_nau.h"
 
+#include <atomic>
+
 #include "base/CCDirector.h"
 #include "base/CCEventDispatcher.h"
 #include "base/CCEventListenerCustom.h"
@@ -123,6 +125,7 @@ Texture2DNau::Texture2DNau(const cocos2d::backend::TextureDescriptor& descriptor
 
 void Texture2DNau::updateTextureDescriptor(const cocos2d::backend::TextureDescriptor& descriptor)
 {
+    shadow.reset();
     TextureBackend::updateTextureDescriptor(descriptor);
     _textureInfo.format = cocos_utils::toNauTypes(descriptor.textureFormat);
     _textureInfo.mipmapNum = descriptor.mipmapNum;
@@ -166,6 +169,10 @@ Texture2DNau::~Texture2DNau()
 
 void Texture2DNau::updateSamplerDescriptor(const cocos2d::backend::SamplerDescriptor& sampler)
 {
+    using Filter = cocos2d::backend::SamplerFilter;
+    using Address = cocos2d::backend::SamplerAddressMode;
+    supportsReplaySampler = sampler.minFilter == Filter::LINEAR && sampler.magFilter == Filter::LINEAR &&
+        sampler.sAddressMode == Address::CLAMP_TO_EDGE && sampler.tAddressMode == Address::CLAMP_TO_EDGE;
     _textureInfo.applySamplerDescriptor(sampler);
 }
 
@@ -201,6 +208,8 @@ void Texture2DNau::updateData(uint8_t* data, std::size_t width, std::size_t heig
         data = convertedData.get();
     }
 
+    if (!level)
+        rememberPixels(0, 0, width, height, data);
     const auto& desc = get_tex_format_desc(info.cflg & TEXFMT_MASK);
     switch (desc.bytesPerElement)
     {
@@ -228,6 +237,58 @@ void Texture2DNau::updateData(uint8_t* data, std::size_t width, std::size_t heig
     }
 }
 
+void Texture2DNau::rememberPixels(size_t x, size_t y, size_t w, size_t h, const uint8_t* data)
+{
+    using F = cocos2d::backend::PixelFormat;
+    if (!data || x + w > _width || y + h > _height)
+    {
+        shadow.reset();
+        return;
+    }
+    if (!shadow)
+    {
+        shadow = std::make_shared<nau::ui::DrawTexture>();
+        shadow->width = _width;
+        shadow->height = _height;
+        shadow->rgba.resize(size_t(_width) * _height * 4);
+    }
+    else if (shadow.use_count() > 1)
+        shadow = std::make_shared<nau::ui::DrawTexture>(*shadow);
+    static std::atomic<uint64_t> nextRevision{1};
+    shadow->revision = nextRevision.fetch_add(1, std::memory_order_relaxed);
+    for (size_t row = 0; row < h; ++row)
+    {
+        auto* dst = shadow->rgba.data() + ((y + row) * _width + x) * 4;
+        if (_textureFormat == F::RGBA8888 || _textureFormat == F::RGB888)
+        {
+            memcpy(dst, data + row * w * 4, w * 4);
+            continue;
+        }
+        for (size_t col = 0; col < w; ++col, dst += 4)
+        {
+            const size_t i = row * w + col;
+            if (_textureFormat == F::A8)
+            {
+                dst[0] = dst[1] = dst[2] = 0;
+                dst[3] = data[i];
+            }
+            else if (_textureFormat == F::I8 || _textureFormat == F::AI88)
+            {
+                const bool pair = _textureFormat == F::AI88;
+                dst[0] = data[pair ? 2 * i : i];
+                dst[1] = pair ? data[2 * i + 1] : 0;
+                dst[2] = 0;
+                dst[3] = 255;
+            }
+            else
+            {
+                shadow.reset();
+                return;
+            }
+        }
+    }
+}
+
 void Texture2DNau::updateCompressedData(uint8_t* data, std::size_t width, std::size_t height, std::size_t dataLen, std::size_t level)
 {
     NAU_FAILURE_ALWAYS("Compressed formats are unsupported.");
@@ -245,6 +306,8 @@ void Texture2DNau::updateSubData(std::size_t xoffset, std::size_t yoffset, std::
         data = convertedData.get();
     }
 
+    if (!level)
+        rememberPixels(xoffset, yoffset, width, height, data);
     const auto& desc = get_tex_format_desc(info.cflg & TEXFMT_MASK);
     switch (desc.bytesPerElement)
     {

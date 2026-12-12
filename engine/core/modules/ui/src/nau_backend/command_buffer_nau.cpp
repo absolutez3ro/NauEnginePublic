@@ -42,6 +42,7 @@
 #include "utils_nau.h"
 
 DAGOR_CC_BACKEND_BEGIN
+thread_local nau::ui::DrawFrame* captureFrame = nullptr;
 
 namespace
 {
@@ -99,6 +100,12 @@ void CommandBufferNau::beginFrame(BaseTexture* backBuffer)
 
 void CommandBufferNau::beginRenderPass(const RenderPassDescriptor& descirptor)
 {
+    if (captureFrame)
+    {
+        if (descirptor.colorAttachmentsTexture[0])
+            captureFrame->supported = false;
+        return;
+    }
     applyRenderPassDescriptor(descirptor);
 }
 
@@ -217,6 +224,12 @@ void CommandBufferNau::setProgramState(ProgramState* programState)
 
 void CommandBufferNau::drawArrays(PrimitiveType primitiveType, std::size_t start, std::size_t count)
 {
+    if (captureFrame)
+    {
+        recordBatch(primitiveType, start, count, false);
+        cleanResources();
+        return;
+    }
     prepareDrawing();
     d3d::draw(cocos_utils::toNauPrimitiveType(primitiveType), start, cocos_utils::toNauPrimitiveCountFromVertexCount(count, primitiveType));
     cleanResources();
@@ -226,6 +239,15 @@ void CommandBufferNau::drawElements(PrimitiveType primitiveType, IndexFormat ind
 {
     NAU_ASSERT(indexType != IndexFormat::U_INT, "int32 indexes are unsupported. It should be part of buffers description.");
 
+    if (captureFrame)
+    {
+        if (indexType != IndexFormat::U_SHORT)
+            captureFrame->supported = false;
+        else
+            recordBatch(primitiveType, offset, count, true);
+        cleanResources();
+        return;
+    }
     prepareDrawing();
     d3d::setind(_indexBuffer->getHandler());
     d3d::drawind(cocos_utils::toNauPrimitiveType(primitiveType), offset / sizeof(uint16_t), cocos_utils::toNauPrimitiveCountFromVertexCount(count, primitiveType), 0);
@@ -248,6 +270,127 @@ void CommandBufferNau::setDepthStencilState(DepthStencilState* depthStencilState
     {
         _depthStencilStateGL = static_cast<DepthStencilStateNau*>(depthStencilState);
     }
+}
+
+void CommandBufferNau::recordBatch(PrimitiveType type, size_t start, size_t count, bool indexed)
+{
+    using namespace cocos2d::backend;
+    if (!count || !captureFrame->supported)
+        return;
+    auto& ok = captureFrame->supported;
+    if (!_programState || !_renderPipeline || !_vertexBuffer ||
+        (type != PrimitiveType::TRIANGLE && type != PrimitiveType::TRIANGLE_STRIP))
+    {
+        captureFrame->rejection = "draw state or topology"; ok = false;
+        return;
+    }
+    // Clear-only depth/stencil passes do not affect a color-only layer. A draw testing
+    // either attachment must stay on the original renderer.
+    const auto& pass = _renderPipeline->m_renderPassDescriptor;
+    if (pass.depthTestEnabled || pass.stencilTestEnabled || _cullMode != CullMode::NONE)
+    {
+        captureFrame->rejection = "depth stencil or cull"; ok = false;
+        return;
+    }
+    auto& b = captureFrame->batches.emplace_back();
+    auto* program = static_cast<ProgramNau*>(_programState->getProgram());
+    b.vs = program->captureVs;
+    b.ps = program->capturePs;
+    const auto& blend = _renderPipeline->blend();
+    b.blend = blend.blendEnabled;
+    b.premultiplied = blend.sourceRGBBlendFactor == BlendFactor::ONE;
+    if (blend.writeMask != ColorWriteMask::ALL || (b.blend && ((!b.premultiplied && blend.sourceRGBBlendFactor != BlendFactor::SRC_ALPHA) ||
+                                                               blend.destinationRGBBlendFactor != BlendFactor::ONE_MINUS_SRC_ALPHA ||
+                                                               blend.rgbBlendOperation != BlendOperation::ADD)))
+    {
+        captureFrame->rejection = "blend"; ok = false;
+        return;
+    }
+    b.strip = type == PrimitiveType::TRIANGLE_STRIP;
+    b.viewport = {_viewPort.x, _viewPort.y, int(_viewPort.w), int(_viewPort.h)};
+    b.scissor = captureClipped ? captureClip : std::array<int, 4>{_viewPort.x, _viewPort.y, _viewPort.x + int(_viewPort.w), _viewPort.y + int(_viewPort.h)};
+    const auto layout = _programState->getVertexLayout();
+    b.stride = unsigned(layout->getStride());
+    for (const auto& entry : layout->getAttributes())
+    {
+        const auto& a = entry.second;
+        if (a.name == "a_position" && (a.format == VertexFormat::FLOAT2 || a.format == VertexFormat::FLOAT3 || a.format == VertexFormat::FLOAT4))
+        {
+            b.offsets[0] = int(a.offset);
+            b.positionFloats = a.format == VertexFormat::FLOAT2 ? 2 : a.format == VertexFormat::FLOAT3 ? 3
+                                                                                                       : 4;
+        }
+        else if (a.name == "a_color" && a.format == VertexFormat::UBYTE4 && a.needToBeNormallized)
+            b.offsets[1] = int(a.offset);
+        else if (a.name == "a_texCoord" && a.format == VertexFormat::FLOAT2)
+            b.offsets[2] = int(a.offset);
+        else
+        {
+            captureFrame->rejection = "vertex input"; ok = false;
+            return;
+        }
+    }
+    char* uniforms = nullptr;
+    size_t size = 0;
+    _programState->getVertexUniformBuffer(&uniforms, size);
+    if (size)
+        b.uniforms.assign(uniforms, uniforms + size);
+    for (const auto& item : _programState->getVertexTextureInfos())
+    {
+        const auto& info = item.second;
+        if (info.textures.size() != 1 || info.slot.size() != 1 || info.slot[0] != 0)
+        {
+            captureFrame->rejection = "texture binding"; ok = false;
+            return;
+        }
+        auto* tex = dynamic_cast<Texture2DNau*>(info.textures[0]);
+        if (!tex || !tex->shadow || !tex->supportsReplaySampler)
+        {
+            captureFrame->rejection = "texture format or sampler"; ok = false;
+            return;
+        }
+        b.texture = tex->shadow;
+    }
+    const auto& vertices = _vertexBuffer->shadow;
+    if (!b.stride || b.offsets[0] < 0)
+    {
+        captureFrame->rejection = "vertex stride"; ok = false;
+        return;
+    }
+    b.count = unsigned(count);
+    size_t first = start, last = start + count;
+    if (indexed)
+    {
+        if (!_indexBuffer || start + count * 2 > _indexBuffer->shadow.size())
+        {
+            captureFrame->rejection = "index data"; ok = false;
+            return;
+        }
+        auto* src = _indexBuffer->shadow.data() + start;
+        b.indices.assign(src, src + count * 2);
+        first = UINT16_MAX;
+        last = 0;
+        for (size_t i = 0; i < count; ++i)
+        {
+            uint16_t index;
+            memcpy(&index, src + i * 2, 2);
+            first = std::min(first, size_t(index));
+            last = std::max(last, size_t(index) + 1);
+        }
+        for (size_t i = 0; i < count; ++i)
+        {
+            uint16_t index;
+            memcpy(&index, src + i * 2, 2);
+            index -= uint16_t(first);
+            memcpy(b.indices.data() + i * 2, &index, 2);
+        }
+    }
+    if (last > vertices.size() / b.stride)
+    {
+        captureFrame->rejection = "vertex data"; ok = false;
+        return;
+    }
+    b.vertices.assign(vertices.begin() + first * b.stride, vertices.begin() + last * b.stride);
 }
 
 void CommandBufferNau::prepareDrawing()
@@ -330,6 +473,10 @@ void CommandBufferNau::setLineWidth(float lineWidth)
 
 void CommandBufferNau::setScissorRect(bool isEnabled, float x, float y, float width, float height)
 {
+    captureClipped = isEnabled;
+    captureClip = {int(x), int(y), int(x + width), int(y + height)};
+    if (captureFrame)
+        return;
     if (isEnabled)
     {
         d3d::setscissor(x, y, width, height);

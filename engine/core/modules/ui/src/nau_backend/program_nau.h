@@ -26,22 +26,21 @@
 
 #pragma once
 
+#include <EASTL/unordered_map.h>
 #include <graphics_assets/shader_asset.h>
 
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-#include <EASTL/unordered_map.h>
-
 #include "base/CCEventListenerCustom.h"
 #include "base/CCRef.h"
+#include "nau/3d/dag_drv3d.h"
+#include "nau/3d/ui_draw_frame.h"
 #include "renderer/backend/Macros.h"
 #include "renderer/backend/Program.h"
 #include "renderer/backend/RenderPipelineDescriptor.h"
 #include "renderer/backend/Types.h"
-#include "nau/3d/dag_drv3d.h"
-
 DAGOR_CC_BACKEND_BEGIN
 
 /**
@@ -173,6 +172,10 @@ public:
         NAU_FAILURE("Not used anywhere.");
         return arr;
     };
+
+private:
+public:
+    std::shared_ptr<const nau::ui::DrawBytes> captureVs, capturePs;
 
 private:
     void computeUniformInfos();

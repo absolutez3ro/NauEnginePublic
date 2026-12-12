@@ -26,17 +26,16 @@
 
 #pragma once
 
-#include "renderer/backend/Macros.h"
-#include "renderer/backend/CommandBuffer.h"
-#include "base/CCEventListenerCustom.h"
-
-#include "nau/3d/dag_drv3d.h"
-
-#include "CCStdC.h"
-
 #include <vector>
 
+#include "CCStdC.h"
+#include "base/CCEventListenerCustom.h"
+#include "nau/3d/dag_drv3d.h"
+#include "nau/3d/ui_draw_frame.h"
+#include "renderer/backend/CommandBuffer.h"
+#include "renderer/backend/Macros.h"
 DAGOR_CC_BACKEND_BEGIN
+extern thread_local nau::ui::DrawFrame* captureFrame;
 
 class BufferNau;
 class RenderPipelineNau;
@@ -176,7 +175,10 @@ private:
         unsigned int w = 0;
         unsigned int h = 0;
     };
-    
+
+    void recordBatch(cocos2d::backend::PrimitiveType type, size_t start, size_t count, bool indexed);
+    std::array<int, 4> captureClip{};
+    bool captureClipped = false;
     void prepareDrawing();
     void bindVertexBuffer() const;
     void bindIndexBuffer() const;

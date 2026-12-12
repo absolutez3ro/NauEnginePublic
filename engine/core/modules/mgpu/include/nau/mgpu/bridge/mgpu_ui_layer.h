@@ -1,4 +1,8 @@
 #pragma once
+namespace nau::ui
+{
+    struct DrawFrame;
+}
 
 // Second-GPU renderer of the UI layer (ui_layer in graphics/src/render_window/render_graph.cpp).
 //
@@ -58,6 +62,7 @@ namespace nau::mgpu::ui_layer
 
     struct FrameDesc
     {
+        const nau::ui::DrawFrame* cocos = nullptr;  // consumed while recording submit()
         uint32_t width = 0; // layer size in pixels, the size of Nau's window
         uint32_t height = 0;
 
@@ -78,6 +83,8 @@ namespace nau::mgpu::ui_layer
 
     struct ReadyLayer
     {
+        bool cocosDrawn = false;
+        bool imguiDrawn = false;
         uint32_t slot = 0;
         // ID3D12Resource* in local memory of Nau's adapter (on its device), D3D12_RESOURCE_STATE_COMMON,
         // DXGI_FORMAT_R8G8B8A8_UNORM (the format drv3d_DX12 creates TEXFMT_R8G8B8A8 | TEXCF_RTARGET textures with).
@@ -107,6 +114,7 @@ namespace nau::mgpu::ui_layer
         bool requested = false; // the switch below (M+U, NAU_UI_GPU1)
         bool attempted = false; // GPU1 was tried (once, when the layer is first requested)
         bool ready = false; // GPU1 has its device, queues and shared textures
+        bool drawsCocos = false;  // displayed layer contains the Cocos draw commands
         bool drawsImGui = false; // this frame Nau shows the ImGui frame drawn by GPU1, GPU0 does not draw ImGui
         bool blurred = false; // the shown layer was blurred by GPU1
         char primaryAdapter[128] = {};

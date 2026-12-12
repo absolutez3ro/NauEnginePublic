@@ -1,17 +1,19 @@
 // Copyright 2024 N-GINN LLC. All rights reserved.
 // Use of this source code is governed by a BSD-3 Clause license that can be found in the LICENSE file.
 
+#include <imgui.h>
+
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-
-#include <imgui.h>
 
 #include "nau/3d/dag_drv3d.h"
 #include "nau/3d/dag_drv3dCmd.h"
 #include "nau/diag/logging.h"
 #include "nau/gpu_profiler/gpu_profiler.h"
 #include "nau/gui/dag_imgui.h"
+#include "nau/service/service_provider.h"
+#include "nau/ui.h"
 #include "render/daBfg/bfg.h"
 #include "render_window_impl.h"
 
@@ -243,6 +245,26 @@ namespace nau::render
             hash.add(frame.width);
             hash.add(frame.height);
             hash.add(frame.blur);
+            hash.add(frame.cocos != nullptr);
+            if (frame.cocos)
+                for (const auto& b : frame.cocos->batches)
+                {
+                    hash.add(b.vs.get());
+                    hash.add(b.ps.get());
+                    hash.add(b.texture ? b.texture->revision : uint64_t{0});
+                    hash.add(b.stride);
+                    hash.add(b.count);
+                    hash.add(b.offsets);
+                    hash.add(b.positionFloats);
+                    hash.add(b.blend);
+                    hash.add(b.premultiplied);
+                    hash.add(b.strip);
+                    hash.add(b.scissor);
+                    hash.add(b.viewport);
+                    hash.add(b.vertices.data(), b.vertices.size());
+                    hash.add(b.indices.data(), b.indices.size());
+                    hash.add(b.uniforms.data(), b.uniforms.size());
+                }
             if (drawData == nullptr)
             {
                 hash.add(frame.fillColor);
@@ -323,6 +345,7 @@ namespace nau::render
 
         state.hasLayer = false;
         state.drawsImGui = false;
+        state.drawsCocos = false;
         if (m_swapchain != DEFAULT_SWAPID)
         {
             return;
@@ -340,7 +363,8 @@ namespace nau::render
             status.attempted = state.initAttempted;
             status.ready = state.renderer.isReady();
             status.drawsImGui = state.drawsImGui;
-            status.blurred = state.drawsImGui && state.textureBlurred;
+            status.drawsCocos = state.drawsCocos;
+            status.blurred = (state.drawsImGui || state.drawsCocos) && state.textureBlurred;
             if (status.ready)
             {
                 copyName(status.primaryAdapter, state.renderer.primaryAdapterName());
@@ -434,6 +458,15 @@ namespace nau::render
         ImDrawData* imguiDrawData = imgui_get_copied_data();
 
         ui_layer::FrameDesc frame;
+        nau::ui::DrawFrame cocosFrame;
+        if (m_uiCompositeRenderer && nau::getServiceProvider().has<nau::ui::UiManager>() &&
+            nau::getServiceProvider().get<nau::ui::UiManager>().captureDrawFrame(cocosFrame) && !cocosFrame.batches.empty())
+            frame.cocos = &cocosFrame;
+        if (cocosFrame.rejection) {
+            static bool reported = false;
+            if (!reported) NAU_LOG_WARNING("Cocos UI stays on GPU0: {}", cocosFrame.rejection);
+            reported = true;
+        }
         frame.imguiDrawData = imguiDrawData;
         frame.width = width;
         frame.height = height;
@@ -451,6 +484,7 @@ namespace nau::render
         frame.fillRect[1] = (height - rectHeight) / 2;
         frame.fillRect[2] = rectWidth;
         frame.fillRect[3] = rectHeight;
+        if (m_uiCompositeRenderer) frame.fillRect[2] = 0; // keep empty real UI transparent
         frame.userToken = state.frame;
         frame.blur = m_uiBlurEnabled;
         frame.waitForResult = state.synchronous;
@@ -499,6 +533,8 @@ namespace nau::render
                     state.releasePending[ready.slot] = true;
                     state.textureHasLayer = true;
                     state.textureBlurred = ready.blurred;
+                    state.textureHasCocos = ready.cocosDrawn;
+                    state.textureHasImGui = ready.imguiDrawn;
                     // Age: Nau frames between the frame the layer was drawn for and the frame that shows it.
                     state.lastAge = static_cast<uint32_t>(state.frame - ready.userToken);
                     state.ageSumSinceReport += state.lastAge;
@@ -555,10 +591,15 @@ namespace nau::render
             submitFrame();
         }
 
-        state.hasLayer = state.textureHasLayer && state.texture.getBaseTex() != nullptr;
+        state.hasLayer = state.renderer.stats().failed == state.reportedFailures && state.textureHasLayer && state.texture.getBaseTex() != nullptr &&
+                         state.textureWidth == width && state.textureHeight == height && state.textureHasCocos == (frame.cocos != nullptr) &&
+                         state.textureHasImGui == (imguiDrawData && imguiDrawData->CmdListsCount > 0);
+        state.drawsCocos = state.hasLayer && state.textureHasCocos;
+        if (state.drawsCocos)
+            nau::gpu_profiler::GpuProfiler::instance().setPlacement("ui_blur", state.textureBlurred ? nau::gpu_profiler::Placement::Gpu1 : nau::gpu_profiler::Placement::Off);
         // While the layer holds the UI, the debug_gui node of GPU0 draws nothing. Until the first layer arrives (and
         // whenever a copy fails) Nau keeps drawing ImGui itself, so the UI never disappears.
-        state.drawsImGui = state.hasLayer && imguiDrawData != nullptr;
+        state.drawsImGui = state.hasLayer && state.textureHasImGui;
         // "features" column of the GPU profiler: ImGui of this frame comes from GPU1 (ui_layer=gpu1); it overrides the
         // ui_layer label set by updateUiLayerSwitch earlier in the same node.
         nau::gpu_profiler::GpuProfiler::instance().setPlacement(
@@ -568,7 +609,7 @@ namespace nau::render
         if (state.drawsImGui)
         {
             // The displayed layer can predate an F6 toggle while GPU1 renders the next one. ui_blur (the blur of the
-            // layers GPU0 still draws, cocos) stays as updateUiLayerSwitch set it.
+            // locally rendered layers) is tracked independently of ImGui placement.
             const auto placement = state.textureBlurred ? nau::gpu_profiler::Placement::Gpu1
                                                         : nau::gpu_profiler::Placement::Off;
             nau::gpu_profiler::GpuProfiler::instance().setPlacement("imgui_blur", placement);
@@ -580,6 +621,8 @@ namespace nau::render
             NAU_LOG_ERROR("mgpu UI layer: {} layer(s) FAILED on GPU1: {}", stats.failed - state.reportedFailures,
                           state.renderer.lastError());
             state.reportedFailures = stats.failed;
+            state.textureHasLayer = false;
+            state.hasSubmittedHash = false;
         }
 
         const auto now = std::chrono::steady_clock::now();
@@ -592,7 +635,7 @@ namespace nau::render
             NAU_LOG_INFO("mgpu UI layer ({}, {}, {} queues, cache {}): {:.1f} reused/s (unchanged UI), {:.1f} layers/s from '{}' "
                          "for {:.1f} frames/s, {}x{}, layer age {:.2f} frames "
                          "(last {}), latency {:.2f} ms (transfer {:.2f} ms), {} completed, {} skipped (busy), {} failed",
-                         imguiDrawData != nullptr ? "imgui" : "test rectangle",
+                         state.drawsCocos ? (state.drawsImGui ? "ImGui + Cocos" : "Cocos") : (state.drawsImGui ? "ImGui" : "no UI"),
                          state.synchronous ? "sync" : "async", ui_layer::toString(state.queueMode),
                          state.cacheUnchanged ? "on" : "off", static_cast<float>(state.reusedSinceReport) / elapsed,
                          static_cast<float>(state.layersSinceReport) / elapsed,
