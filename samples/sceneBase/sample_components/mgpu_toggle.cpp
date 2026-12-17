@@ -337,12 +337,12 @@ namespace nau::sample
         ImGui::Text("Scene FPS: %.1f", ImGui::GetIO().Framerate);
         ImGui::Text("M - toggle plasma demo");
 
-        auto& properties = getServiceProvider().get<GlobalProperties>();
+        GlobalProperties& properties = getServiceProvider().get<GlobalProperties>();
         if (properties.getValue<bool>("render/ssao/enabled").value_or(false))
         {
-            if (auto window = getServiceProvider().get<ICoreGraphics>().getDefaultRenderWindow().lock())
+            if (render::IRenderWindow::Ptr window = getServiceProvider().get<ICoreGraphics>().getDefaultRenderWindow().lock())
             {
-                const auto mode = window->getAmbientOcclusionMode();
+                const render::AmbientOcclusionMode mode = window->getAmbientOcclusionMode();
                 const bool requested = properties.getValue<bool>("render/ssao/mgpu").value_or(false);
                 const char* gpu = window->usesSecondaryGpuForSsao() ? "GPU1" : (requested ? "GPU0 (GPU1 requested)" : "GPU0");
                 ImGui::Separator();

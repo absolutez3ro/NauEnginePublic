@@ -725,7 +725,7 @@ namespace nau::mgpu::bridge
         }
 
         SharedTexture shared;
-        const auto texture = CD3DX12_RESOURCE_DESC::Tex2D(desc.format, desc.width, desc.height, 1, 1);
+        const D3D12_RESOURCE_DESC texture = CD3DX12_RESOURCE_DESC::Tex2D(desc.format, desc.width, desc.height, 1, 1);
         if (Result<> created = shared.initialize(*secondaryDevice(), *primaryDevice(), texture); !created)
         {
             return created.getError();

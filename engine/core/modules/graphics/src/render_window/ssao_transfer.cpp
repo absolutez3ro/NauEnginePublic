@@ -60,11 +60,11 @@ namespace nau::render
             uint32_t width;
             uint32_t height;
 
-            Result<> initialize(ID3D12Device& device, uint32_t w, uint32_t h, const Shader& shader)
+            Result<> initialize(ID3D12Device& device, uint32_t textureWidth, uint32_t textureHeight, const Shader& shader)
             {
-                width = w;
-                height = h;
-                const auto& code = shader.bytecode;
+                width = textureWidth;
+                height = textureHeight;
+                const ReadOnlyBuffer& code = shader.bytecode;
                 if (FAILED(device.CreateRootSignature(0, code.data(), code.size(), COM_ARGS(&signature))))
                 {
                     return NauMakeError("Could not load the SSAO compute root signature");
@@ -78,8 +78,8 @@ namespace nau::render
                 }
 
                 const CD3DX12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE_DEFAULT);
-                const auto inputDesc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_FLOAT, w, h, 1, 1);
-                const auto outputDesc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R8_UNORM, w, h, 1, 1, 1, 0,
+                const D3D12_RESOURCE_DESC inputDesc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_FLOAT, width, height, 1, 1);
+                const D3D12_RESOURCE_DESC outputDesc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R8_UNORM, width, height, 1, 1, 1, 0,
                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
                 if (FAILED(device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &inputDesc,
                         D3D12_RESOURCE_STATE_COPY_DEST, nullptr, COM_ARGS(&depth))) ||
@@ -97,7 +97,7 @@ namespace nau::render
                 {
                     return NauMakeError("Could not allocate SSAO descriptors");
                 }
-                auto handle = descriptors->GetCPUDescriptorHandleForHeapStart();
+                D3D12_CPU_DESCRIPTOR_HANDLE handle = descriptors->GetCPUDescriptorHandleForHeapStart();
                 device.CreateShaderResourceView(depth.Get(), nullptr, handle);
                 handle.ptr += device.GetDescriptorHandleIncrementSize(views.Type);
                 device.CreateUnorderedAccessView(output.Get(), nullptr, nullptr, handle);
@@ -138,7 +138,12 @@ namespace nau::render
 
         struct InputSlot
         {
-            enum class State { available, copying, submitted };
+            enum class State
+            {
+                available,
+                copying,
+                submitted
+            };
             eastl::shared_ptr<Producer> producer;
             TexPtr image;
             Event ready;
@@ -153,7 +158,7 @@ namespace nau::render
             bool held = false;
         };
 
-        class Channel final : public SsaoTransfer
+        class Channel final : public ISsaoTransfer
         {
         public:
             ~Channel() override
@@ -167,7 +172,7 @@ namespace nau::render
 
             Result<> initialize(uint32_t width, uint32_t height, const Shader& shader)
             {
-                auto* device = static_cast<ID3D12Device*>(d3d::get_device());
+                ID3D12Device* device = static_cast<ID3D12Device*>(d3d::get_device());
                 if (!device)
                 {
                     return NauMakeError("No DX12 render device");
@@ -176,14 +181,14 @@ namespace nau::render
                 {
                     return initialized;
                 }
-                auto pass = eastl::make_shared<ComputePass>();
+                eastl::shared_ptr<ComputePass> pass = eastl::make_shared<ComputePass>();
                 if (Result<> created = pass->initialize(*m_bridge.secondaryDevice(), width, height, shader); !created)
                 {
                     return created;
                 }
                 for (InputSlot& slot : m_inputs)
                 {
-                    auto input = m_bridge.createInput({width, height, DXGI_FORMAT_R32_FLOAT});
+                    Result<bridge::TransferInput> input = m_bridge.createInput({width, height, DXGI_FORMAT_R32_FLOAT});
                     if (!input)
                     {
                         return input.getError();
@@ -271,12 +276,12 @@ namespace nau::render
 
             Result<bool> receive(BaseTexture& target) override
             {
-                auto completed = m_bridge.pump();
+                Result<eastl::optional<bridge::TransferFrame>> completed = m_bridge.pump();
                 if (!completed)
                 {
                     return completed.getError();
                 }
-                if (const auto& latest = *completed)
+                if (const eastl::optional<bridge::TransferFrame>& latest = *completed)
                 {
                     if (!m_pending || latest->id != m_pending->frame)
                     {
@@ -330,14 +335,14 @@ namespace nau::render
         };
     }  // namespace
 
-    Result<eastl::unique_ptr<SsaoTransfer>> SsaoTransfer::create(uint32_t width, uint32_t height, const Shader& shader)
+    Result<eastl::unique_ptr<ISsaoTransfer>> ISsaoTransfer::create(uint32_t width, uint32_t height, const Shader& shader)
     {
-        auto channel = eastl::make_unique<Channel>();
+        eastl::unique_ptr<Channel> channel = eastl::make_unique<Channel>();
         if (Result<> initialized = channel->initialize(width, height, shader); !initialized)
         {
             return initialized.getError();
         }
-        return eastl::unique_ptr<SsaoTransfer>{eastl::move(channel)};
+        return eastl::unique_ptr<ISsaoTransfer>{eastl::move(channel)};
     }
 }  // namespace nau::render
 

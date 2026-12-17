@@ -1,3 +1,5 @@
+// ambient_occlusion.h
+//
 // Copyright 2026 N-GINN LLC. All rights reserved.
 // Use of this source code is governed by a BSD-3 Clause license that can be found in the LICENSE file.
 
@@ -41,7 +43,7 @@ namespace nau::render
 #if defined(NAU_ENABLE_MGPU)
         void disableTransfer(const char* reason);
         ShaderAssetView::Ptr m_computeShader;
-        eastl::unique_ptr<SsaoTransfer> m_transfer;
+        eastl::unique_ptr<ISsaoTransfer> m_transfer;
         bool m_transferFailed = false;
 #endif
         bool m_registered = false;

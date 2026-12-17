@@ -54,7 +54,7 @@ namespace nau::sample
                 if (wParam == VK_F8)
                 {
 #if defined(NAU_ENABLE_MGPU)
-                    auto& properties = getServiceProvider().get<GlobalProperties>();
+                    GlobalProperties& properties = getServiceProvider().get<GlobalProperties>();
                     const bool enabled = properties.getValue<bool>("render/ssao/mgpu").value_or(false);
                     return static_cast<bool>(properties.setValue("render/ssao/mgpu", !enabled));
 #else

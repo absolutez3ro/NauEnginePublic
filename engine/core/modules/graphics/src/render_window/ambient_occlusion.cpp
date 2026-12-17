@@ -56,7 +56,7 @@ namespace nau::render
         if (!shaderPath.empty())
         {
             ShaderAssetRef compute{shaderPath};
-            auto shader = co_await compute.getAssetViewTyped<ShaderAssetView>().doTry();
+            Result<ShaderAssetView::Ptr> shader = co_await compute.getAssetViewTyped<ShaderAssetView>().doTry();
             if (shader)
             {
                 m_computeShader = *shader;
@@ -209,7 +209,7 @@ namespace nau::render
                 disableTransfer("The compute shader or device recovery handler is unavailable");
                 return;
             }
-            auto transfer = SsaoTransfer::create(m_width, m_height, *m_computeShader->getShader());
+            Result<eastl::unique_ptr<ISsaoTransfer>> transfer = ISsaoTransfer::create(m_width, m_height, *m_computeShader->getShader());
             if (!transfer)
             {
                 disableTransfer(transfer.getError()->what());
