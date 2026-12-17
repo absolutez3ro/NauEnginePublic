@@ -177,10 +177,12 @@ namespace nau::render
                 {
                     return NauMakeError("No DX12 render device");
                 }
+                NAU_LOG_INFO("SSAO: initializing the transfer bridge at {}x{}", width, height);
                 if (Result<> initialized = m_bridge.initialize(device, {width, height, DXGI_FORMAT_R8_UNORM}); !initialized)
                 {
                     return initialized;
                 }
+                NAU_LOG_INFO("SSAO: creating compute resources on {}", m_bridge.secondaryAdapterName());
                 eastl::shared_ptr<ComputePass> pass = eastl::make_shared<ComputePass>();
                 if (Result<> created = pass->initialize(*m_bridge.secondaryDevice(), width, height, shader); !created)
                 {
