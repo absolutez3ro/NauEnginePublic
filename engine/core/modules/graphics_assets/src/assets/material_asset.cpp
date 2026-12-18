@@ -1630,11 +1630,29 @@ namespace nau
         }
     }
 
+    bool MaterialAssetView::hasProperty(eastl::string_view pipelineName, eastl::string_view propertyName) const
+    {
+        const auto pipeline = m_pipelines.find(eastl::string(pipelineName));
+        if (pipeline == m_pipelines.end())
+        {
+            return false;
+        }
+
+        const auto& properties = pipeline->second.properties;
+        const auto property = properties.find(eastl::string(propertyName));
+        return property != properties.end() && property->second.parentBuffer != nullptr;
+    }
+
     void MaterialAssetView::setSampler(eastl::string_view pipelineName, eastl::string_view samplerName, d3d::SamplerHandle sampler, uint32_t slot)
     {
-        const eastl::string pipelineKey(pipelineName);
-        NAU_ASSERT(m_pipelines.contains(pipelineKey));
-        SamplerCache& binding = m_pipelines.at(pipelineKey).samplerOverrides[eastl::string(samplerName)];
+        const auto pipeline = m_pipelines.find(eastl::string(pipelineName));
+        if (pipeline == m_pipelines.end())
+        {
+            NAU_ASSERT(false, "Cannot bind a sampler to a missing material pipeline");
+            return;
+        }
+
+        SamplerCache& binding = pipeline->second.samplerOverrides[eastl::string(samplerName)];
         binding.handle = sampler;
         binding.slot = slot;
         binding.stages.insert(STAGE_PS);

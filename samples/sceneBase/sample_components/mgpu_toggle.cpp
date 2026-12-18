@@ -14,9 +14,9 @@
 #include "nau/app/global_properties.h"
 #include "nau/graphics/core_graphics.h"
 #include "nau/input.h"
+#include "nau/render/mgpu_transfer_stage.h"
 #include "nau/render/render_window.h"
 #include "nau/service/service_provider.h"
-#include "nau/render/mgpu_transfer_stage.h"
 #include "nau/threading/spin_lock.h"
 #include "plasma_pass.h"
 

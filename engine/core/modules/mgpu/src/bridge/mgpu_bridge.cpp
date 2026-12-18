@@ -731,7 +731,7 @@ namespace nau::mgpu::bridge
             return created.getError();
         }
 
-        // Imported textures may outlive the channel while the renderer retires its last copy.
+        // Keep both heaps alive until the renderer retires its last copy.
         if (Result<> retained = check(shared.consumer->SetPrivateDataInterface(__uuidof(ID3D12Heap), shared.consumerHeap.Get()),
                 "Retain the primary input heap"); !retained)
         {

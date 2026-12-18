@@ -5,8 +5,8 @@
 
 #include <EASTL/algorithm.h>
 
-#include "nau/app/global_properties.h"
 #include "nau/3d/dag_drvDecl.h"
+#include "nau/app/global_properties.h"
 #include "nau/diag/logging.h"
 #include "nau/service/service_provider.h"
 #include "nau/shaders/shader_globals.h"
@@ -23,6 +23,14 @@ namespace nau::render
 
         constexpr uint32_t AO_DIVISOR = 2;
         constexpr float DEPTH_THRESHOLD = 0.2f;
+
+        bool hasOcclusionConstants(const MaterialAssetView& material, eastl::string_view pipeline)
+        {
+            return material.hasProperty(pipeline, "aoProjection") &&
+                   material.hasProperty(pipeline, "aoInverseProjection") &&
+                   material.hasProperty(pipeline, "aoSizes") &&
+                   material.hasProperty(pipeline, "aoFilter");
+        }
     }  // namespace
 
     bool AmbientOcclusion::isRequested()
@@ -51,6 +59,26 @@ namespace nau::render
         {
             co_yield NauMakeError("Failed to load the configured SSAO materials");
         }
+
+        if (!hasOcclusionConstants(*m_rawMaterial, "default"))
+        {
+            co_yield NauMakeError("The SSAO material requires a default pipeline with SSAO constants");
+        }
+        if (!hasOcclusionConstants(*m_postMaterial, "downsample"))
+        {
+            co_yield NauMakeError("The SSAO post material requires a downsample pipeline with SSAO constants");
+        }
+        if (!hasOcclusionConstants(*m_postMaterial, "debugBilinear"))
+        {
+            co_yield NauMakeError("The SSAO post material requires a debugBilinear pipeline with SSAO constants");
+        }
+
+        m_blurAvailable = hasOcclusionConstants(*m_postMaterial, "boxBlur");
+        if (!m_blurAvailable)
+        {
+            NAU_LOG_WARNING("SSAO: boxBlur is missing or incompatible. Using unfiltered SSAO.");
+        }
+
 #if defined(NAU_ENABLE_MGPU)
         const eastl::string shaderPath = readSetting<eastl::string>("render/ssao/computeShader", {});
         if (!shaderPath.empty())
@@ -65,10 +93,6 @@ namespace nau::render
 #endif
         m_rawMaterial->enableAutoSetTextures(false);
         m_postMaterial->enableAutoSetTextures(false);
-        if (m_postMaterial->getPipelineNames().count("boxBlur") == 0)
-        {
-            NAU_LOG_WARNING("AO: the post material is missing boxBlur. Update the AO material and shader cache to enable filtering.");
-        }
 
         d3d::SamplerInfo sampler;
         sampler.filter_min_mode = sampler.filter_mag_mode = d3d::FilterMode::Linear;
@@ -76,7 +100,7 @@ namespace nau::render
         sampler.address_mode_u = sampler.address_mode_v = sampler.address_mode_w = d3d::AddressMode::Clamp;
         m_linearClamp = d3d::create_sampler(sampler);
         m_postMaterial->setSampler("debugBilinear", "aoLinearClamp", m_linearClamp, 0);
-        if (m_postMaterial->getPipelineNames().count("boxBlur") != 0)
+        if (m_blurAvailable)
         {
             m_postMaterial->setSampler("boxBlur", "aoLinearClamp", m_linearClamp, 0);
         }
@@ -150,12 +174,11 @@ namespace nau::render
         }
         m_halfDepth = d3d::create_tex(nullptr, width, height, TEXFMT_R32F | TEXCF_RTARGET, 1, u8"ao_depth");
         m_result = d3d::create_tex(nullptr, width, height, TEXFMT_R8 | TEXCF_RTARGET, 1, u8"ao_result");
-        const bool blurAvailable = m_postMaterial->getPipelineNames().count("boxBlur") != 0;
-        if (blurAvailable)
+        if (m_blurAvailable)
         {
             m_blurredResult = d3d::create_tex(nullptr, width, height, TEXFMT_R8 | TEXCF_RTARGET, 1, u8"ao_blurred_result");
         }
-        if (!m_halfDepth || !m_result || (blurAvailable && !m_blurredResult))
+        if (!m_halfDepth || !m_result || (m_blurAvailable && !m_blurredResult))
         {
             releaseTargets();
             return false;

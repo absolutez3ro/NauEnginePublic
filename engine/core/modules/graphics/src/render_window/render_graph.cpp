@@ -275,7 +275,7 @@ namespace nau::render
 
         if (m_swapchain == DEFAULT_SWAPID)
         {
-            // The game loop can cache UI data before the first graph declaration runs.
+            // Initialize ImGui before the game loop can cache the first frame.
             imgui_switch_state();
             imgui_update();
             imgui_endframe();

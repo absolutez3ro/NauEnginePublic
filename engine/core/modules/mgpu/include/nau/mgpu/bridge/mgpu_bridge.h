@@ -95,8 +95,10 @@ namespace nau::mgpu::bridge
         const char* secondaryAdapterName() const;
 
         /**
-         * @brief Allocate a row-major texture for a primary-to-secondary copy.
-         * Complete primary writes before submitting the producer. Reuse the input only after pump returns its result.
+         * @brief Allocates a shared input for a primary-to-secondary copy.
+         * Complete primary writes before submitting the producer. Reuse the input only after pump() returns its result.
+         * @param desc Dimensions and format of the row-major texture.
+         * @return Both device views of the input or an allocation error.
          */
         Result<TransferInput> createInput(TextureDesc desc) const;
 

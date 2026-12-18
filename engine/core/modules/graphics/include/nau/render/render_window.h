@@ -43,11 +43,12 @@ namespace nau::render
         int x = 0, y = 0, width = 0, height = 0;
     };
 
+    /** @brief Selects how the main view displays screen-space ambient occlusion. */
     enum class AmbientOcclusionMode : uint32_t
     {
-        off = 0,
-        lighting = 1,
-        debug = 2
+        off = 0,       ///< Skip SSAO.
+        lighting = 1,  ///< Apply SSAO to indirect lighting.
+        debug = 2      ///< Display the AO map.
     };
 
     struct NAU_ABSTRACT_TYPE IRenderWindow : public virtual IRefCounted
@@ -71,9 +72,10 @@ namespace nau::render
         {
             return AmbientOcclusionMode::off;
         }
+
         /**
-         * @brief Requests a mode for SSAO enabled at startup, preserving its resources. Thread safe.
-         * With render/ssao/enabled=false this has no rendering effect and cannot enable SSAO at runtime.
+         * @brief Requests a display mode from any thread.
+         * SSAO must be enabled at startup for the mode to affect rendering.
          * @param mode The requested SSAO mode.
          */
         virtual void setAmbientOcclusionMode(AmbientOcclusionMode /*mode*/)

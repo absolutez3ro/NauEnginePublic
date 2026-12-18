@@ -1275,7 +1275,9 @@ void DeviceContext::releaseTextureToCommon(Image *image)
 void DeviceContext::ExecutionContext::releaseTextureToCommon(Image *image)
 {
   if (!readyCommandList())
+  {
     return;
+  }
   contextState.resourceStates.useTextureAsReadBack(contextState.graphicsCommandListBarrierBatch,
     contextState.graphicsCommandListSplitBarrierTracker, image, SubresourceIndex::make(0));
   contextState.graphicsCommandListBarrierBatch.execute(contextState.cmdBuffer);

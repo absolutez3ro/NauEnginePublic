@@ -8,9 +8,9 @@
 #include <EASTL/array.h>
 
 #include "nau/3d/dag_resPtr.h"
+#include "nau/diag/logging.h"
 #include "nau/directx/d3dx12.h"
 #include "nau/mgpu/bridge/mgpu_bridge.h"
-#include "nau/diag/logging.h"
 
 namespace nau::render
 {
@@ -49,7 +49,7 @@ namespace nau::render
             return dag::make_texture_raw(params);
         }
 
-        // Dispatches execute serially on the bridge compute queue. Each one copies its result out before the next dispatch.
+        /** @brief Resources reused by serial dispatches on the bridge compute queue. */
         struct ComputePass
         {
             ComPtr<ID3D12RootSignature> signature;
@@ -105,7 +105,7 @@ namespace nau::render
             }
         };
 
-        // The bridge retains this object, including both GPU resources, through retirement.
+        /** @brief Keeps both views of the input alive until the bridge retires the dispatch. */
         struct Producer final : bridge::ITransferProducer
         {
             bridge::TransferInput input;
@@ -161,9 +161,15 @@ namespace nau::render
         class Channel final : public ISsaoTransfer
         {
         public:
+            Channel() = default;
+            Channel(const Channel&) = delete;
+            Channel(Channel&&) = delete;
+            Channel& operator=(const Channel&) = delete;
+            Channel& operator=(Channel&&) = delete;
+
             ~Channel() override
             {
-                if (m_frame)
+                if (m_frame != 0)
                 {
                     NAU_LOG_INFO("SSAO: {} frames, {} rendered with GPU1 results, {} rendered locally",
                         m_frame, m_secondaryFrames, m_frame - m_secondaryFrames);
@@ -188,23 +194,11 @@ namespace nau::render
                 {
                     return created;
                 }
-                for (InputSlot& slot : m_inputs)
+                if (Result<> inputs = initializeInputs(pass); !inputs)
                 {
-                    Result<bridge::TransferInput> input = m_bridge.createInput({width, height, DXGI_FORMAT_R32_FLOAT});
-                    if (!input)
-                    {
-                        return input.getError();
-                    }
-                    slot.producer = eastl::make_shared<Producer>();
-                    slot.producer->pass = pass;
-                    slot.producer->input = eastl::move(*input);
-                    slot.image = importTexture(slot.producer->input.primary.Get(), u8"ssao_shared_depth", TEXCF_UPDATE_DESTINATION | TEXFMT_R32F);
-                    slot.ready.reset(d3d::create_event_query());
-                    if (!slot.image || !slot.ready)
-                    {
-                        return NauMakeError("Could not import or track the SSAO input");
-                    }
+                    return inputs;
                 }
+
                 NAU_LOG_INFO("SSAO: {} renders the scene, {} computes SSAO at {}x{}",
                     m_bridge.primaryAdapterName(), m_bridge.secondaryAdapterName(), width, height);
                 return ResultSuccess;
@@ -213,31 +207,12 @@ namespace nau::render
             Result<> submit(BaseTexture& depth, const math::Matrix4& projection, const math::Matrix4& inverseProjection) override
             {
                 ++m_frame;
-                for (size_t index = 0; index < SLOT_COUNT; ++index)
+                if (Result<> released = releaseCompletedOutputs(); !released)
                 {
-                    OutputSlot& output = m_outputs[index];
-                    if (output.held && d3d::get_event_query_status(output.lastUse.get(), false))
-                    {
-                        if (Result<> released = m_bridge.releaseFrame(index); !released)
-                        {
-                            return released;
-                        }
-                        output.held = false;
-                    }
+                    return released;
                 }
 
-                InputSlot* newest = nullptr;
-                for (InputSlot& slot : m_inputs)
-                {
-                    if (slot.state == InputSlot::State::copying && d3d::get_event_query_status(slot.ready.get(), true))
-                    {
-                        slot.state = InputSlot::State::available;
-                        if (!newest || slot.frame > newest->frame)
-                        {
-                            newest = &slot;
-                        }
-                    }
-                }
+                InputSlot* newest = takeNewestInput();
                 // Keep one dispatch in flight so a slow adapter cannot build a queue of obsolete depth maps.
                 if (newest && !m_pending)
                 {
@@ -253,27 +228,7 @@ namespace nau::render
                     }
                 }
 
-                for (InputSlot& slot : m_inputs)
-                {
-                    if (slot.state != InputSlot::State::available)
-                    {
-                        continue;
-                    }
-                    const ComputePass& pass = *slot.producer->pass;
-                    const float w = static_cast<float>(pass.width);
-                    const float h = static_cast<float>(pass.height);
-                    slot.producer->constants = {projection, inverseProjection, math::Vector4(0.0f), math::Vector4(w, h, w, h)};
-                    if (!slot.image->update(&depth) ||
-                        !d3d::driver_command(DRV3D_COMMAND_RELEASE_TEXTURE_TO_COMMON, slot.image.get(), nullptr, nullptr) ||
-                        !d3d::issue_event_query(slot.ready.get()))
-                    {
-                        return NauMakeError("Could not enqueue the SSAO depth copy");
-                    }
-                    slot.frame = m_frame;
-                    slot.state = InputSlot::State::copying;
-                    break;
-                }
-                return ResultSuccess;
+                return queueDepthCopy(depth, projection, inverseProjection);
             }
 
             Result<bool> receive(BaseTexture& target) override
@@ -327,6 +282,88 @@ namespace nau::render
             }
 
         private:
+            Result<> initializeInputs(const eastl::shared_ptr<ComputePass>& pass)
+            {
+                for (InputSlot& slot : m_inputs)
+                {
+                    Result<bridge::TransferInput> input = m_bridge.createInput({pass->width, pass->height, DXGI_FORMAT_R32_FLOAT});
+                    if (!input)
+                    {
+                        return input.getError();
+                    }
+                    slot.producer = eastl::make_shared<Producer>();
+                    slot.producer->pass = pass;
+                    slot.producer->input = eastl::move(*input);
+                    slot.image = importTexture(slot.producer->input.primary.Get(), u8"ssao_shared_depth", TEXCF_UPDATE_DESTINATION | TEXFMT_R32F);
+                    slot.ready.reset(d3d::create_event_query());
+                    if (!slot.image || !slot.ready)
+                    {
+                        return NauMakeError("Could not import or track the SSAO input");
+                    }
+                }
+                return ResultSuccess;
+            }
+
+            Result<> releaseCompletedOutputs()
+            {
+                for (size_t index = 0; index < SLOT_COUNT; ++index)
+                {
+                    OutputSlot& output = m_outputs[index];
+                    if (output.held && d3d::get_event_query_status(output.lastUse.get(), false))
+                    {
+                        if (Result<> released = m_bridge.releaseFrame(index); !released)
+                        {
+                            return released;
+                        }
+                        output.held = false;
+                    }
+                }
+                return ResultSuccess;
+            }
+
+            /** @brief Recycles completed copies and selects the most recent depth image. */
+            InputSlot* takeNewestInput()
+            {
+                InputSlot* newest = nullptr;
+                for (InputSlot& slot : m_inputs)
+                {
+                    if (slot.state == InputSlot::State::copying && d3d::get_event_query_status(slot.ready.get(), true))
+                    {
+                        slot.state = InputSlot::State::available;
+                        if (!newest || slot.frame > newest->frame)
+                        {
+                            newest = &slot;
+                        }
+                    }
+                }
+                return newest;
+            }
+
+            Result<> queueDepthCopy(BaseTexture& depth, const math::Matrix4& projection, const math::Matrix4& inverseProjection)
+            {
+                for (InputSlot& slot : m_inputs)
+                {
+                    if (slot.state != InputSlot::State::available)
+                    {
+                        continue;
+                    }
+                    const ComputePass& pass = *slot.producer->pass;
+                    const float width = static_cast<float>(pass.width);
+                    const float height = static_cast<float>(pass.height);
+                    slot.producer->constants = {projection, inverseProjection, math::Vector4(0.0f), math::Vector4(width, height, width, height)};
+                    if (!slot.image->update(&depth) ||
+                        !d3d::driver_command(DRV3D_COMMAND_RELEASE_TEXTURE_TO_COMMON, slot.image.get(), nullptr, nullptr) ||
+                        !d3d::issue_event_query(slot.ready.get()))
+                    {
+                        return NauMakeError("Could not enqueue the SSAO depth copy");
+                    }
+                    slot.frame = m_frame;
+                    slot.state = InputSlot::State::copying;
+                    break;
+                }
+                return ResultSuccess;
+            }
+
             bridge::TransferBridge m_bridge;
             eastl::array<InputSlot, SLOT_COUNT> m_inputs;
             eastl::array<OutputSlot, SLOT_COUNT> m_outputs;

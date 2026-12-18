@@ -196,6 +196,14 @@ namespace nau
         bool isAutoSetTexturesEnabled() const { return m_autoSetTextures; }
 
         /**
+         * @brief Checks whether a pipeline exposes a writable constant buffer property.
+         * @param pipelineName The material pipeline.
+         * @param propertyName The shader variable to look up.
+         * @return False if the pipeline or the property is missing.
+         */
+        bool hasProperty(eastl::string_view pipelineName, eastl::string_view propertyName) const;
+
+        /**
          * @brief Sets a property for a specified pipeline.
          *
          * @param [in] pipelineName The name of the pipeline.
