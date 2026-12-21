@@ -28,6 +28,7 @@ nau_add_module(${TargetName}
 target_link_libraries(${TargetName} PUBLIC Render PRIVATE
   d3d12
   dxgi
+  D3DCompiler.lib
 )
 
 target_include_directories(${TargetName} PUBLIC

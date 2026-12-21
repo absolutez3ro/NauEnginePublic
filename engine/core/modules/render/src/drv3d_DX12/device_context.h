@@ -859,6 +859,7 @@ struct FrameInfo
   eastl::vector<GraphicsProgramID> deletedGraphicPrograms;
   eastl::vector<backend::ShaderModuleManager::AnyShaderModuleUniquePointer> deletedShaderModules;
   eastl::vector<Query *> deletedQueries;
+  eastl::vector<ComPtr<ID3D12Resource>> usedExternalResources;
   ShaderResourceViewDescriptorHeapManager resourceViewHeaps;
   SamplerDescriptorHeapManager samplerHeaps;
   BackendQueryManager backendQueryManager;
@@ -1366,6 +1367,9 @@ class DeviceContext : protected ResourceUsageHistoryDataSetDebugger, public debu
       const ClearDepthStencilValue &value);
     void clearColorImage(Image *image, ImageViewState view, D3D12_CPU_DESCRIPTOR_HANDLE view_descriptor, const ClearColorValue &value);
     void copyImage(Image *src, Image *dst, const ImageCopy &copy);
+    void copyExternalBuffer(Image *image, ID3D12Resource *buffer,
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint, bool toBuffer);
+    void queueExternalFence(ID3D12Fence *fence, uint64_t value, bool wait);
     void resolveMultiSampleImage(Image *src, Image *dst);
     void blitImage(Image *src, Image *dst, ImageViewState src_view, ImageViewState dst_view,
       D3D12_CPU_DESCRIPTOR_HANDLE src_view_descroptor, D3D12_CPU_DESCRIPTOR_HANDLE dst_view_descriptor, D3D12_RECT src_rect,
@@ -1805,6 +1809,9 @@ public:
   void clearDepthStencilImage(Image *image, const ImageSubresourceRange &area, const ClearDepthStencilValue &value);
   void clearColorImage(Image *image, const ImageSubresourceRange &area, const ClearColorValue &value);
   void copyImage(Image *src, Image *dst, const ImageCopy &copy);
+  void copyExternalBuffer(Image *image, ID3D12Resource *buffer,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint, bool toBuffer);
+  void queueExternalFence(ID3D12Fence *fence, uint64_t value, bool wait);
   void resolveMultiSampleImage(Image *src, Image *dst);
   void flushDraws();
   // Similar to flushDraws, with the exception that it will only execute a flush when no queries are active.

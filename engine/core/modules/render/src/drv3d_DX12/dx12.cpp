@@ -1379,6 +1379,44 @@ int d3d::driver_command(int command, void *par1, void *par2, void *par3)
   switch (command)
   {
     case DRV3D_COMMAND_GET_BUFFER_GPU_ADDRESS: return on_get_buffer_gpu_address(par1, par2);
+    case DRV3D_COMMAND_D3D12_COPY_EXTERNAL_BUFFER:
+    {
+      if (!par1 || !par2 || !par3) return 0;
+      auto *texture = cast_to_texture_base(static_cast<BaseTexture *>(par1));
+      auto *image = texture->getDeviceImage();
+      auto *buffer = static_cast<ID3D12Resource *>(par2);
+      const auto &copy = *static_cast<const D3D12ExternalBufferCopy *>(par3);
+      if (!image || !image->hasTrackedState()) return 0;
+      ComPtr<ID3D12Device> owner;
+      if (FAILED(buffer->GetDevice(COM_ARGS(&owner))) ||
+          owner.Get() != drv3d_dx12::api_state.device.getDevice()) return 0;
+      auto desc = image->getHandle()->GetDesc();
+      const auto format = static_cast<DXGI_FORMAT>(copy.format);
+      const bool compatible = desc.Format == format ||
+        (format == DXGI_FORMAT_R16G16B16A16_FLOAT && desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS) ||
+        (format == DXGI_FORMAT_R32_FLOAT && desc.Format == DXGI_FORMAT_R32_TYPELESS) ||
+        (format == DXGI_FORMAT_R16_FLOAT && desc.Format == DXGI_FORMAT_R16_TYPELESS);
+      if (!compatible || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+          desc.MipLevels != 1 || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1) return 0;
+      desc.Format = format;
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+      UINT64 bytes = 0;
+      owner->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+      const auto bufferDesc = buffer->GetDesc();
+      if (bufferDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || bufferDesc.Width < bytes) return 0;
+      ScopedCommitLock ctxLock{drv3d_dx12::api_state.device.getContext()};
+      drv3d_dx12::api_state.device.getContext().copyExternalBuffer(image, buffer, footprint, copy.toBuffer);
+      return 1;
+    }
+    case DRV3D_COMMAND_D3D12_EXTERNAL_FENCE:
+    {
+      if (!par1 || !par2) return 0;
+      const auto &sync = *static_cast<const D3D12ExternalFenceSync *>(par2);
+      ScopedCommitLock ctxLock{drv3d_dx12::api_state.device.getContext()};
+      drv3d_dx12::api_state.device.getContext().queueExternalFence(
+        static_cast<ID3D12Fence *>(par1), sync.value, sync.wait);
+      return 1;
+    }
     case DRV3D_COMMAND_COMPILE_PIPELINE_SET: return on_driver_command_compile_pipeline_set(par1);
     case DRV3D_COMMAND_REMOVE_DEBUG_BREAK_STRING_SEARCH:
       drv3d_dx12::api_state.device.getContext().removeDebugBreakString({static_cast<const char *>(par1)});
