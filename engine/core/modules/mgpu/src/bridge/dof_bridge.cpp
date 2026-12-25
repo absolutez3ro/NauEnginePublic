@@ -11,6 +11,7 @@
 #include "nau/platform/windows/windows_headers.h"
 #include "nau/directx/d3d12.h"
 #include "nau/directx/d3dx12.h"
+#include <dxgi1_2.h>
 #include <d3dcompiler.h>
 
 namespace nau::mgpu::bridge
